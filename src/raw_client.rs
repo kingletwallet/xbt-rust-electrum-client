@@ -39,7 +39,7 @@ use crate::stream::ClonableStream;
 
 use crate::api::ElectrumApi;
 use crate::batch::Batch;
-use crate::config::AuthProvider;
+use crate::config::{AuthProvider, TlsPin};
 use crate::types::*;
 
 /// Client name sent to the server during protocol version negotiation.
@@ -49,18 +49,7 @@ pub const CLIENT_NAME: &str = "";
 pub const PROTOCOL_VERSION_MIN: &str = "1.4";
 
 /// Maximum protocol version supported by this client.
-pub const PROTOCOL_VERSION_MAX: &str = "1.6";
-
-/// Checks if a protocol version string is at least the specified major.minor version.
-fn is_protocol_version_at_least(version: &str, major: u32, minor: u32) -> bool {
-    let mut parts = version.split('.');
-    let v_major = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let v_minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-    match (v_major, v_minor) {
-        (Some(v_major), Some(v_minor)) => v_major > major || (v_major == major && v_minor >= minor),
-        _ => false,
-    }
-}
+pub const PROTOCOL_VERSION_MAX: &str = "1.8";
 
 macro_rules! impl_batch_call {
     ( $self:expr, $data:expr, $call:ident ) => {{
@@ -347,6 +336,43 @@ impl RawClient<ElectrumSslStream> {
 
         Ok(client)
     }
+
+    /// Like [`Self::new_ssl`], with an optional TLS pin. Pinning is not implemented for the
+    /// OpenSSL backend, so `Some` is rejected instead of being silently ignored.
+    pub fn new_ssl_pinned<A: ToSocketAddrsDomain + Clone>(
+        socket_addrs: A,
+        validate_domain: bool,
+        pin: Option<TlsPin<'_>>,
+        timeout: Option<Duration>,
+        auth_provider: Option<AuthProvider>,
+    ) -> Result<Self, Error> {
+        reject_tls_pin(pin)?;
+        Self::new_ssl(socket_addrs, validate_domain, timeout, auth_provider)
+    }
+
+    /// Like [`Self::new_ssl_from_stream`], with an optional TLS pin (rejected, see
+    /// [`Self::new_ssl_pinned`]).
+    pub fn new_ssl_from_stream_pinned<A: ToSocketAddrsDomain>(
+        socket_addrs: A,
+        validate_domain: bool,
+        pin: Option<TlsPin<'_>>,
+        stream: TcpStream,
+        auth_provider: Option<AuthProvider>,
+    ) -> Result<Self, Error> {
+        reject_tls_pin(pin)?;
+        Self::new_ssl_from_stream(socket_addrs, validate_domain, stream, auth_provider)
+    }
+}
+
+#[cfg(feature = "openssl")]
+fn reject_tls_pin(pin: Option<TlsPin<'_>>) -> Result<(), Error> {
+    match pin {
+        Some(_) => Err(Error::Message(
+            "ca_certificate and certificate_fingerprint are only supported with the rustls backends"
+                .to_string(),
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
@@ -407,6 +433,197 @@ mod danger {
     any(feature = "rustls", feature = "rustls-ring"),
     not(feature = "openssl")
 ))]
+mod pinning {
+    use std::sync::{Arc, Mutex};
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, RootCertStore};
+
+    use super::certificate_fingerprint;
+
+    /// Error text when no certificate in the server's chain matches the pinned fingerprint.
+    pub const FINGERPRINT_MISMATCH: &str =
+        "no certificate in the server's chain matches the pinned fingerprint";
+
+    fn webpki_verifier(
+        roots: RootCertStore,
+        provider: &Arc<CryptoProvider>,
+    ) -> Result<Arc<WebPkiServerVerifier>, rustls::Error> {
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+
+    // Both verifiers check the handshake signature for real, with the end-entity key.
+    macro_rules! verify_signatures_with_provider {
+        () => {
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        };
+    }
+
+    /// Accepts a server whose chain contains the certificate with the pinned SHA-256
+    /// fingerprint; see [`crate::ConfigBuilder::certificate_fingerprint`].
+    #[derive(Debug)]
+    pub struct FingerprintVerifier {
+        pin: [u8; 32],
+        provider: Arc<CryptoProvider>,
+    }
+
+    impl FingerprintVerifier {
+        pub fn new(pin: [u8; 32], provider: Arc<CryptoProvider>) -> Self {
+            Self { pin, provider }
+        }
+    }
+
+    impl ServerCertVerifier for FingerprintVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let mut chain = std::iter::once(end_entity).chain(intermediates).enumerate();
+            match chain.find(|(_, c)| certificate_fingerprint(c) == self.pin) {
+                None => Err(rustls::Error::General(FINGERPRINT_MISMATCH.to_string())),
+                // The pinned certificate itself: no chain or name to check. The handshake
+                // signature, verified with this certificate's key, proves the server holds
+                // its private key.
+                Some((0, _)) => Ok(ServerCertVerified::assertion()),
+                // A CA in the chain: full verification with it as the only trust anchor.
+                Some((_, ca)) => {
+                    let mut roots = RootCertStore::empty();
+                    roots.add(ca.clone().into_owned())?;
+                    webpki_verifier(roots, &self.provider)?.verify_server_cert(
+                        end_entity,
+                        intermediates,
+                        server_name,
+                        ocsp,
+                        now,
+                    )
+                }
+            }
+        }
+
+        verify_signatures_with_provider!();
+    }
+
+    /// What [`ChainRecorder`] saw during the handshake.
+    #[derive(Debug)]
+    pub struct RecordedChain {
+        pub chain: Vec<Vec<u8>>,
+        pub publicly_trusted: bool,
+    }
+
+    /// Accepts any certificate and records the chain, plus whether it verifies against the
+    /// given public roots. Only for fetching certificates: nothing may be sent over it.
+    #[derive(Debug)]
+    pub struct ChainRecorder {
+        public: Arc<WebPkiServerVerifier>,
+        provider: Arc<CryptoProvider>,
+        pub recorded: Mutex<Option<RecordedChain>>,
+    }
+
+    impl ChainRecorder {
+        pub fn new(
+            public_roots: RootCertStore,
+            provider: Arc<CryptoProvider>,
+        ) -> Result<Self, rustls::Error> {
+            Ok(Self {
+                public: webpki_verifier(public_roots, &provider)?,
+                provider,
+                recorded: Mutex::new(None),
+            })
+        }
+    }
+
+    impl ServerCertVerifier for ChainRecorder {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let publicly_trusted = self
+                .public
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+                .is_ok();
+            let chain = std::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|c| c.to_vec())
+                .collect();
+            let mut recorded = self
+                .recorded
+                .lock()
+                .map_err(|_| rustls::Error::General("poisoned lock".to_string()))?;
+            *recorded = Some(RecordedChain {
+                chain,
+                publicly_trusted,
+            });
+            Ok(ServerCertVerified::assertion())
+        }
+
+        verify_signatures_with_provider!();
+    }
+}
+
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+pub use pinning::FINGERPRINT_MISMATCH;
+
+/// SHA-256 fingerprint of a DER-encoded certificate, the value
+/// [`ConfigBuilder::certificate_fingerprint`] expects.
+///
+/// [`ConfigBuilder::certificate_fingerprint`]: crate::ConfigBuilder::certificate_fingerprint
+pub fn certificate_fingerprint(der: &[u8]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    sha256::Hash::hash(der).to_byte_array()
+}
+
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
 /// Transport type used to establish a Rustls TLS encrypted/authenticated connection with the server
 pub type ElectrumSslStream = StreamOwned<ClientConnection, TcpStream>;
 #[cfg(all(
@@ -422,14 +639,34 @@ impl RawClient<ElectrumSslStream> {
         timeout: Option<Duration>,
         auth_provider: Option<AuthProvider>,
     ) -> Result<Self, Error> {
+        Self::new_ssl_pinned(socket_addrs, validate_domain, None, timeout, auth_provider)
+    }
+
+    /// Like [`Self::new_ssl`], but if `pin` is `Some`, the server is verified against it
+    /// instead of the webpki roots; see [`ConfigBuilder::ca_certificate`] and
+    /// [`ConfigBuilder::certificate_fingerprint`].
+    ///
+    /// [`ConfigBuilder::ca_certificate`]: crate::ConfigBuilder::ca_certificate
+    /// [`ConfigBuilder::certificate_fingerprint`]: crate::ConfigBuilder::certificate_fingerprint
+    pub fn new_ssl_pinned<A: ToSocketAddrsDomain + Clone>(
+        socket_addrs: A,
+        validate_domain: bool,
+        pin: Option<TlsPin<'_>>,
+        timeout: Option<Duration>,
+        auth_provider: Option<AuthProvider>,
+    ) -> Result<Self, Error> {
         debug!(
-            "new_ssl socket_addrs.domain():{:?} validate_domain:{} timeout:{:?}",
+            "new_ssl socket_addrs.domain():{:?} validate_domain:{} pin:{:?} timeout:{:?}",
             socket_addrs.domain(),
             validate_domain,
+            pin.map(|p| match p {
+                TlsPin::CaCertificate(_) => "ca_certificate",
+                TlsPin::Fingerprint(_) => "certificate_fingerprint",
+            }),
             timeout
         );
 
-        if validate_domain {
+        if validate_domain || pin.is_some() {
             socket_addrs.domain().ok_or(Error::MissingDomain)?;
         }
 
@@ -438,11 +675,23 @@ impl RawClient<ElectrumSslStream> {
                 let stream = connect_with_total_timeout(socket_addrs.clone(), timeout)?;
                 stream.set_read_timeout(Some(timeout))?;
                 stream.set_write_timeout(Some(timeout))?;
-                Self::new_ssl_from_stream(socket_addrs, validate_domain, stream, auth_provider)
+                Self::new_ssl_from_stream_pinned(
+                    socket_addrs,
+                    validate_domain,
+                    pin,
+                    stream,
+                    auth_provider,
+                )
             }
             None => {
                 let stream = TcpStream::connect(socket_addrs.clone())?;
-                Self::new_ssl_from_stream(socket_addrs, validate_domain, stream, auth_provider)
+                Self::new_ssl_from_stream_pinned(
+                    socket_addrs,
+                    validate_domain,
+                    pin,
+                    stream,
+                    auth_provider,
+                )
             }
         }
     }
@@ -454,58 +703,68 @@ impl RawClient<ElectrumSslStream> {
         tcp_stream: TcpStream,
         auth_provider: Option<AuthProvider>,
     ) -> Result<Self, Error> {
+        Self::new_ssl_from_stream_pinned(
+            socket_addr,
+            validate_domain,
+            None,
+            tcp_stream,
+            auth_provider,
+        )
+    }
+
+    /// Like [`Self::new_ssl_from_stream`], with an optional TLS pin (see
+    /// [`Self::new_ssl_pinned`]).
+    pub fn new_ssl_from_stream_pinned<A: ToSocketAddrsDomain>(
+        socket_addr: A,
+        validate_domain: bool,
+        pin: Option<TlsPin<'_>>,
+        tcp_stream: TcpStream,
+        auth_provider: Option<AuthProvider>,
+    ) -> Result<Self, Error> {
         use std::convert::TryFrom;
 
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            // We install a crypto provider depending on the set feature.
-            #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
-            rustls::crypto::CryptoProvider::install_default(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            )
-            .map_err(|_| {
-                Error::CouldNotCreateConnection(rustls::Error::General(
-                    "Failed to install CryptoProvider".to_string(),
-                ))
-            })?;
-
-            #[cfg(feature = "rustls-ring")]
-            rustls::crypto::CryptoProvider::install_default(
-                rustls::crypto::ring::default_provider(),
-            )
-            .map_err(|_| {
-                Error::CouldNotCreateConnection(rustls::Error::General(
-                    "Failed to install CryptoProvider".to_string(),
-                ))
-            })?;
-        }
-
+        let provider = default_crypto_provider()?;
         let builder = ClientConfig::builder();
 
-        let config = if validate_domain {
-            socket_addr.domain().ok_or(Error::MissingDomain)?;
-
-            let store = webpki_roots::TLS_SERVER_ROOTS
-                .iter()
-                .map(|t| TrustAnchor {
-                    subject: Der::from_slice(t.subject),
-                    subject_public_key_info: Der::from_slice(t.spki),
-                    name_constraints: t.name_constraints.map(Der::from_slice),
-                })
-                .collect::<RootCertStore>();
-
-            // TODO: cert pinning
-            builder.with_root_certificates(store).with_no_client_auth()
-        } else {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(std::sync::Arc::new(
-                    #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
-                    danger::NoCertificateVerification::new(rustls::crypto::aws_lc_rs::default_provider()),
-                    #[cfg(feature = "rustls-ring")]
-                    danger::NoCertificateVerification::new(rustls::crypto::ring::default_provider()),
-                ))
-                .with_no_client_auth()
-        };
+        let config =
+            match pin {
+                // A pinned CA always means full verification: chain to these anchors only
+                // (no webpki roots) and the certificate must be valid for the host.
+                Some(TlsPin::CaCertificate(pem)) => {
+                    socket_addr.domain().ok_or(Error::MissingDomain)?;
+                    builder
+                        .with_root_certificates(root_store_from_pem(pem)?)
+                        .with_no_client_auth()
+                }
+                Some(TlsPin::Fingerprint(fingerprint)) => {
+                    socket_addr.domain().ok_or(Error::MissingDomain)?;
+                    builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(std::sync::Arc::new(
+                            pinning::FingerprintVerifier::new(*fingerprint, provider),
+                        ))
+                        .with_no_client_auth()
+                }
+                None if validate_domain => {
+                    socket_addr.domain().ok_or(Error::MissingDomain)?;
+                    builder
+                        .with_root_certificates(webpki_root_store())
+                        .with_no_client_auth()
+                }
+                None => builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(
+                        #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
+                        danger::NoCertificateVerification::new(
+                            rustls::crypto::aws_lc_rs::default_provider(),
+                        ),
+                        #[cfg(feature = "rustls-ring")]
+                        danger::NoCertificateVerification::new(
+                            rustls::crypto::ring::default_provider(),
+                        ),
+                    ))
+                    .with_no_client_auth(),
+            };
 
         let domain = socket_addr.domain().unwrap_or("NONE").to_string();
         let session = ClientConnection::new(
@@ -522,6 +781,181 @@ impl RawClient<ElectrumSslStream> {
 
         Ok(client)
     }
+}
+
+/// Installs the crate's default rustls crypto provider if none is installed yet, and
+/// returns the process default.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+pub(crate) fn default_crypto_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, Error> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // We install a crypto provider depending on the set feature. This fails if another
+        // thread installed one in the meantime, which is fine: that one is used below.
+        #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        );
+
+        #[cfg(feature = "rustls-ring")]
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+    }
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| {
+            Error::CouldNotCreateConnection(rustls::Error::General(
+                "Failed to install CryptoProvider".to_string(),
+            ))
+        })
+}
+
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn webpki_root_store() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .map(|t| TrustAnchor {
+            subject: Der::from_slice(t.subject),
+            subject_public_key_info: Der::from_slice(t.spki),
+            name_constraints: t.name_constraints.map(Der::from_slice),
+        })
+        .collect::<RootCertStore>()
+}
+
+/// The certificates a TLS server presents, see [`fetch_server_certificates`].
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+#[derive(Debug, Clone)]
+pub struct ServerCertificates {
+    /// DER-encoded certificates in the order the server sent them, end-entity first.
+    pub chain: Vec<Vec<u8>>,
+    /// Whether the chain verifies against the built-in webpki roots and is valid for the
+    /// host in the URL, i.e. would be accepted without any pin.
+    pub publicly_trusted: bool,
+}
+
+/// Fetches the certificate chain an `ssl://` server presents, e.g. to show its fingerprint
+/// before choosing one for [`ConfigBuilder::certificate_fingerprint`].
+///
+/// Completes the TLS handshake with any certificate and then closes the connection
+/// without sending anything over it: no Electrum request is made. Honours the socks5
+/// proxy and timeout in `config`; any pin in `config` is not used.
+///
+/// [`ConfigBuilder::certificate_fingerprint`]: crate::ConfigBuilder::certificate_fingerprint
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+pub fn fetch_server_certificates(
+    url: &str,
+    config: &crate::Config,
+) -> Result<ServerCertificates, Error> {
+    use std::convert::TryFrom;
+
+    let addr = url
+        .strip_prefix("ssl://")
+        .ok_or_else(|| Error::Message("fetching certificates needs an ssl:// URL".to_string()))?;
+    let timeout = config.timeout();
+
+    #[cfg(feature = "proxy")]
+    let (mut tcp, domain) = match config.socks5() {
+        Some(proxy) => {
+            let target = addr.to_target_addr()?;
+            let domain = target.domain().map(str::to_string);
+            let stream = match proxy.credentials.as_ref() {
+                Some(cred) => Socks5Stream::connect_with_password(
+                    &proxy.addr,
+                    target,
+                    &cred.username,
+                    &cred.password,
+                    timeout,
+                )?,
+                None => Socks5Stream::connect(&proxy.addr, target, timeout)?,
+            };
+            (stream.into_inner(), domain)
+        }
+        None => (
+            connect_tcp(addr, timeout)?,
+            addr.domain().map(str::to_string),
+        ),
+    };
+    #[cfg(not(feature = "proxy"))]
+    let (mut tcp, domain) = (
+        connect_tcp(addr, timeout)?,
+        addr.domain().map(str::to_string),
+    );
+    tcp.set_read_timeout(timeout)?;
+    tcp.set_write_timeout(timeout)?;
+
+    let domain = domain.ok_or(Error::MissingDomain)?;
+    let recorder = Arc::new(
+        pinning::ChainRecorder::new(webpki_root_store(), default_crypto_provider()?)
+            .map_err(Error::CouldNotCreateConnection)?,
+    );
+    let tls_config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(recorder.clone())
+        .with_no_client_auth();
+    let mut conn = ClientConnection::new(
+        Arc::new(tls_config),
+        ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
+    )
+    .map_err(Error::CouldNotCreateConnection)?;
+
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)?;
+    }
+    conn.send_close_notify();
+    // Best effort: the chain is already recorded.
+    let _ = conn.complete_io(&mut tcp);
+
+    let recorded = recorder
+        .recorded
+        .lock()?
+        .take()
+        .ok_or_else(|| Error::Message("the server sent no certificate".to_string()))?;
+    Ok(ServerCertificates {
+        chain: recorded.chain,
+        publicly_trusted: recorded.publicly_trusted,
+    })
+}
+
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn connect_tcp(addr: &str, timeout: Option<Duration>) -> Result<TcpStream, Error> {
+    match timeout {
+        Some(timeout) => connect_with_total_timeout(addr, timeout),
+        None => Ok(TcpStream::connect(addr)?),
+    }
+}
+
+/// Builds a root store from PEM-encoded CA certificates. Errors if the PEM is malformed,
+/// a certificate is rejected as a trust anchor, or no certificate is found at all.
+#[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+pub(crate) fn root_store_from_pem(pem: &[u8]) -> Result<RootCertStore, Error> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+
+    let mut store = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        let cert =
+            cert.map_err(|e| Error::Message(format!("invalid CA certificate PEM: {e:?}")))?;
+        store.add(cert).map_err(Error::CouldNotCreateConnection)?;
+    }
+    if store.is_empty() {
+        return Err(Error::Message(
+            "no certificate found in CA certificate PEM".to_string(),
+        ));
+    }
+    Ok(store)
 }
 
 #[cfg(feature = "proxy")]
@@ -572,6 +1006,30 @@ impl RawClient<ElectrumProxyStream> {
         timeout: Option<Duration>,
         auth_provider: Option<AuthProvider>,
     ) -> Result<RawClient<ElectrumSslStream>, Error> {
+        Self::new_proxy_ssl_pinned(
+            target_addr,
+            validate_domain,
+            None,
+            proxy,
+            timeout,
+            auth_provider,
+        )
+    }
+
+    #[cfg(all(
+        any(feature = "openssl", feature = "rustls", feature = "rustls-ring",),
+        feature = "proxy",
+    ))]
+    /// Like [`Self::new_proxy_ssl`], with an optional TLS pin; see
+    /// [`RawClient::new_ssl_pinned`].
+    pub fn new_proxy_ssl_pinned<T: ToTargetAddr>(
+        target_addr: T,
+        validate_domain: bool,
+        pin: Option<TlsPin<'_>>,
+        proxy: &crate::Socks5Config,
+        timeout: Option<Duration>,
+        auth_provider: Option<AuthProvider>,
+    ) -> Result<RawClient<ElectrumSslStream>, Error> {
         let target = target_addr.to_target_addr()?;
 
         let mut stream = match proxy.credentials.as_ref() {
@@ -588,7 +1046,13 @@ impl RawClient<ElectrumProxyStream> {
         stream.get_mut().set_read_timeout(timeout)?;
         stream.get_mut().set_write_timeout(timeout)?;
 
-        RawClient::new_ssl_from_stream(target, validate_domain, stream.into_inner(), auth_provider)
+        RawClient::new_ssl_from_stream_pinned(
+            target,
+            validate_domain,
+            pin,
+            stream.into_inner(),
+            auth_provider,
+        )
     }
 }
 
@@ -1018,39 +1482,7 @@ impl<T: Read + Write> ElectrumApi for RawClient<T> {
         );
         let result = self.call(req)?;
 
-        // Check protocol version to determine response format
-        let is_v1_6_or_later = {
-            let protocol_version = self.protocol_version.lock()?;
-            protocol_version
-                .as_ref()
-                .map(|v| is_protocol_version_at_least(v, 1, 6))
-                .unwrap_or(false)
-        };
-
-        if is_v1_6_or_later {
-            // v1.6+: headers field contains array of hex strings
-            let mut deserialized: GetHeadersRes = serde_json::from_value(result)?;
-            for header_hex in &deserialized.header_hexes {
-                let header_bytes = Vec::<u8>::from_hex(header_hex)?;
-                deserialized.headers.push(deserialize(&header_bytes)?);
-            }
-            deserialized.header_hexes.clear();
-            Ok(deserialized)
-        } else {
-            // v1.4: hex field contains concatenated headers
-            let deserialized: GetHeadersResLegacy = serde_json::from_value(result)?;
-            let mut headers = Vec::new();
-            for i in 0..deserialized.count {
-                let (start, end) = (i * 80, (i + 1) * 80);
-                headers.push(deserialize(&deserialized.raw_headers[start..end])?);
-            }
-            Ok(GetHeadersRes {
-                max: deserialized.max,
-                count: deserialized.count,
-                header_hexes: Vec::new(),
-                headers,
-            })
-        }
+        GetHeadersRes::parse(result)
     }
 
     fn estimate_fee(&self, number: usize, mode: Option<EstimationMode>) -> Result<f64, Error> {

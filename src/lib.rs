@@ -60,5 +60,24 @@ pub mod utils;
 pub use api::ElectrumApi;
 pub use batch::Batch;
 pub use client::*;
-pub use config::{AuthProvider, Config, ConfigBuilder, Socks5Config};
+pub use config::{AuthProvider, Config, ConfigBuilder, Socks5Config, TlsPin};
 pub use types::*;
+
+pub use raw_client::certificate_fingerprint;
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+pub use raw_client::FINGERPRINT_MISMATCH;
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+pub use raw_client::{fetch_server_certificates, ServerCertificates};
+
+#[cfg(all(
+    test,
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+mod tls_pin_tests;

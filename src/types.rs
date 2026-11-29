@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use bitcoin::blockdata::block;
-use bitcoin::consensus::encode::deserialize;
+use bitcoin::consensus::encode::{deserialize, deserialize_partial};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Script, Txid};
@@ -277,9 +277,9 @@ pub struct MempoolInfoRes {
     pub incrementalrelayfee: f64,
 }
 
-/// Response to a [`block_headers`](../client/struct.Client.html#method.block_headers) request (protocol v1.4, legacy format).
+/// Response to a [`block_headers`](../client/struct.Client.html#method.block_headers) request in the concatenated form.
 ///
-/// In protocol v1.4, the headers are returned as a single concatenated hex string.
+/// The headers are returned as a single hex string, up to protocol v1.4 and by some later servers.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct GetHeadersResLegacy {
     /// Maximum number of headers returned in a single response.
@@ -304,6 +304,48 @@ pub struct GetHeadersRes {
     /// Array of block headers (populated after parsing).
     #[serde(skip)]
     pub headers: Vec<block::Header>,
+}
+
+impl GetHeadersRes {
+    /// Reads an answer by its form, not by the negotiated version: a server on the BLAKE2b
+    /// chain can negotiate 1.8 and still send the concatenated form.
+    pub(crate) fn parse(result: serde_json::Value) -> Result<Self, Error> {
+        let answer = result.clone();
+        let parsed = if result.get("headers").is_some() {
+            // A list of hex strings, one header each.
+            let mut parsed: GetHeadersRes = serde_json::from_value(result)?;
+            for header_hex in &parsed.header_hexes {
+                let header_bytes = Vec::<u8>::from_hex(header_hex)?;
+                parsed.headers.push(deserialize(&header_bytes)?);
+            }
+            parsed.header_hexes.clear();
+            parsed
+        } else {
+            // One hex string. Headers are 80 or 164 bytes and each says which in its first
+            // four bytes, so the run is walked through the decoder.
+            let legacy: GetHeadersResLegacy = serde_json::from_value(result)?;
+            let mut headers = Vec::new();
+            let mut rest = legacy.raw_headers.as_slice();
+            for _ in 0..legacy.count {
+                let (header, read) = deserialize_partial(rest)?;
+                headers.push(header);
+                rest = &rest[read..];
+            }
+            if !rest.is_empty() {
+                return Err(Error::InvalidResponse(answer));
+            }
+            GetHeadersRes {
+                max: legacy.max,
+                count: legacy.count,
+                header_hexes: Vec::new(),
+                headers,
+            }
+        };
+        if parsed.headers.len() != parsed.count {
+            return Err(Error::InvalidResponse(answer));
+        }
+        Ok(parsed)
+    }
 }
 
 /// Response to a [`script_get_balance`](../client/struct.Client.html#method.script_get_balance) request.
@@ -531,7 +573,82 @@ impl From<std::sync::mpsc::RecvError> for Error {
 mod tests {
     use crate::ScriptStatus;
 
-    use super::{Param, Request};
+    use super::{GetHeadersRes, Param, Request};
+
+    // The real headers at heights 0 and 961640. Decoding the second needs the rust-bitcoin
+    // fork patched in, as bdk-ffi builds this crate.
+    const V1: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b\
+                      12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
+    const V2: &str = concat!(
+        "000000a0657e02138733654183a2c7320d85ca9d743fe139c4bb01000000000000000000c137a8515a0f",
+        "6b3aaf6049cc7611787c022ad523d51094be0a0363d0dc0bc7684dca936a4f8d001a5671798c84daeb49",
+        "4dca936a00000000b1ccf00d0300000000000000000000001e0300000000000000000000000000000000",
+        "000068ac0e000000000000000000000000000000000000000000000000000000000000000000",
+    );
+    const V2_HASH: &str = "0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb";
+
+    fn concatenated(count: usize, hex: String) -> serde_json::Value {
+        serde_json::json!({"count": count, "max": 2016, "hex": hex})
+    }
+
+    #[test]
+    fn headers_in_a_list() {
+        let res = GetHeadersRes::parse(
+            serde_json::json!({"count": 2, "max": 2016, "headers": [V1, V2]}),
+        )
+        .unwrap();
+        assert_eq!(res.headers.len(), 2);
+        assert_eq!(res.headers[1].block_hash().to_string(), V2_HASH);
+    }
+
+    #[test]
+    fn concatenated_headers_are_walked_by_their_own_length() {
+        let res = GetHeadersRes::parse(concatenated(4, format!("{V1}{V1}{V2}{V2}"))).unwrap();
+        assert_eq!(res.count, 4);
+        assert_eq!(res.headers.len(), 4);
+        assert_eq!(res.headers[0].block_hash(), res.headers[1].block_hash());
+        assert_eq!(res.headers[3].block_hash().to_string(), V2_HASH);
+    }
+
+    #[test]
+    fn no_headers_is_an_empty_answer() {
+        assert!(GetHeadersRes::parse(concatenated(0, String::new()))
+            .unwrap()
+            .headers
+            .is_empty());
+    }
+
+    #[test]
+    fn a_cut_header_is_an_error_not_a_panic() {
+        let cut = V2[..V2.len() - 2].to_string();
+        assert!(GetHeadersRes::parse(concatenated(1, cut)).is_err());
+        assert!(GetHeadersRes::parse(concatenated(2, V1.to_string())).is_err());
+        assert!(GetHeadersRes::parse(concatenated(usize::MAX, V2.to_string())).is_err());
+    }
+
+    #[test]
+    fn more_bytes_than_headers_is_an_error() {
+        assert!(GetHeadersRes::parse(concatenated(1, format!("{V2}{V2}"))).is_err());
+        assert!(GetHeadersRes::parse(concatenated(1, format!("{V2}00"))).is_err());
+        assert!(GetHeadersRes::parse(concatenated(0, V2.to_string())).is_err());
+    }
+
+    #[test]
+    fn a_count_the_list_does_not_hold_is_an_error() {
+        let list = |count: usize, headers: Vec<&str>| {
+            serde_json::json!({"count": count, "max": 2016, "headers": headers})
+        };
+        assert!(GetHeadersRes::parse(list(2, vec![V2])).is_err());
+        assert!(GetHeadersRes::parse(list(1, vec![V2, V2])).is_err());
+        // Read as empty, this would look like a server with nothing to say.
+        assert!(GetHeadersRes::parse(list(8, vec![])).is_err());
+    }
+
+    #[test]
+    fn an_answer_in_neither_form_is_an_error() {
+        let answer = serde_json::json!({"count": 1, "max": 2016});
+        assert!(GetHeadersRes::parse(answer).is_err());
+    }
 
     #[test]
     fn script_status_roundtrip() {

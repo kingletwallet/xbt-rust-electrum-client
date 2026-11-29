@@ -22,6 +22,10 @@ pub struct Config {
     retry: u8,
     /// when ssl, validate the domain, default true
     validate_domain: bool,
+    /// when ssl, PEM-encoded CA certificate(s) to use as the only trust anchors, default None
+    ca_certificate: Option<Vec<u8>>,
+    /// when ssl, SHA-256 fingerprint of one certificate in the server's chain, default None
+    certificate_fingerprint: Option<[u8; 32]>,
     /// Optional authorization provider for dynamic token injection
     authorization_provider: Option<AuthProvider>,
 }
@@ -34,6 +38,20 @@ impl std::fmt::Debug for Config {
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .field("validate_domain", &self.validate_domain)
+            .field(
+                "ca_certificate",
+                &self
+                    .ca_certificate
+                    .as_ref()
+                    .map(|pem| format!("<{} bytes>", pem.len())),
+            )
+            .field(
+                "certificate_fingerprint",
+                &self
+                    .certificate_fingerprint
+                    .as_ref()
+                    .map(|fp| fp.iter().map(|b| format!("{b:02X}")).collect::<String>()),
+            )
             .field(
                 "authorization_provider",
                 &self.authorization_provider.as_ref().map(|_| "<provider>"),
@@ -93,6 +111,37 @@ impl ConfigBuilder {
     /// Sets if the domain has to be validated
     pub fn validate_domain(mut self, validate_domain: bool) -> Self {
         self.config.validate_domain = validate_domain;
+        self
+    }
+
+    /// Pins the TLS trust anchors to the given PEM-encoded CA certificate(s), e.g. a
+    /// self-hosted server's private root CA.
+    ///
+    /// When set, the server certificate must chain to one of these certificates and be
+    /// valid for the host in the URL (DNS name or IP address). The built-in webpki roots
+    /// are not used, and `validate_domain(false)` is ignored: a pinned CA always means full
+    /// verification. Only supported with the `rustls` / `rustls-ring` backends.
+    pub fn ca_certificate(mut self, pem: Option<Vec<u8>>) -> Self {
+        self.config.ca_certificate = pem;
+        self
+    }
+
+    /// Pins the server to the SHA-256 fingerprint of one certificate in the chain it
+    /// presents (the hash of the DER encoding, as `openssl x509 -fingerprint -sha256` shows).
+    ///
+    /// - If the fingerprint matches a CA certificate in the chain, e.g. a self-hosted
+    ///   server's private root CA, that certificate becomes the only trust anchor: the server
+    ///   certificate must chain to it and be valid for the host in the URL. The server must
+    ///   send that CA certificate in its chain.
+    /// - If it matches the server (end-entity) certificate, e.g. a self-signed one, exactly
+    ///   that certificate is accepted, without host name or validity period checks.
+    /// - Otherwise the connection is refused.
+    ///
+    /// The built-in webpki roots are not used, and `validate_domain(false)` is ignored. Cannot
+    /// be combined with [`Self::ca_certificate`]. Only supported with the `rustls` /
+    /// `rustls-ring` backends.
+    pub fn certificate_fingerprint(mut self, fingerprint: Option<[u8; 32]>) -> Self {
+        self.config.certificate_fingerprint = fingerprint;
         self
     }
 
@@ -161,6 +210,32 @@ impl Config {
         self.validate_domain
     }
 
+    /// Get the configuration for `ca_certificate`
+    ///
+    /// Set this with [`ConfigBuilder::ca_certificate`]
+    pub fn ca_certificate(&self) -> Option<&[u8]> {
+        self.ca_certificate.as_deref()
+    }
+
+    /// Get the configuration for `certificate_fingerprint`
+    ///
+    /// Set this with [`ConfigBuilder::certificate_fingerprint`]
+    pub fn certificate_fingerprint(&self) -> Option<&[u8; 32]> {
+        self.certificate_fingerprint.as_ref()
+    }
+
+    /// The TLS pin to use, if any. Errors if both a CA certificate and a fingerprint are set.
+    pub fn tls_pin(&self) -> Result<Option<TlsPin<'_>>, crate::Error> {
+        match (self.ca_certificate(), self.certificate_fingerprint()) {
+            (Some(_), Some(_)) => Err(crate::Error::Message(
+                "set either ca_certificate or certificate_fingerprint, not both".to_string(),
+            )),
+            (Some(pem), None) => Ok(Some(TlsPin::CaCertificate(pem))),
+            (None, Some(fingerprint)) => Ok(Some(TlsPin::Fingerprint(fingerprint))),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Get the configuration for `authorization_provider`
     ///
     /// Set this with [`ConfigBuilder::authorization_provider`]
@@ -181,9 +256,22 @@ impl Default for Config {
             timeout: None,
             retry: 1,
             validate_domain: true,
+            ca_certificate: None,
+            certificate_fingerprint: None,
             authorization_provider: None,
         }
     }
+}
+
+/// How a TLS server is pinned instead of being verified against the webpki roots.
+#[derive(Debug, Clone, Copy)]
+pub enum TlsPin<'a> {
+    /// PEM-encoded CA certificate(s) as the only trust anchors; see
+    /// [`ConfigBuilder::ca_certificate`].
+    CaCertificate(&'a [u8]),
+    /// SHA-256 fingerprint of one certificate in the server's chain; see
+    /// [`ConfigBuilder::certificate_fingerprint`].
+    Fingerprint(&'a [u8; 32]),
 }
 
 #[cfg(test)]

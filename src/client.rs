@@ -63,6 +63,8 @@ macro_rules! impl_inner_call {
 
                     if retries_exhausted(failed_attempts, $self.config.retry()) {
                         warn!("call '{}' failed after {} attempts", stringify!($name), failed_attempts);
+                        // Keep the last cause too, or with retry 0 the list would be empty.
+                        errors.push(e);
                         return Err(Error::AllAttemptsErrored(errors));
                     }
 
@@ -115,35 +117,47 @@ impl ClientType {
     /// the [Config]
     pub fn from_config(url: &str, config: &Config) -> Result<Self, Error> {
         let auth_provider = config.authorization_provider().cloned();
+        let pin = config.tls_pin()?;
 
         #[cfg(any(feature = "openssl", feature = "rustls", feature = "rustls-ring"))]
         if url.starts_with("ssl://") {
             let url = url.replacen("ssl://", "", 1);
             #[cfg(feature = "proxy")]
             let raw_client = match config.socks5() {
-                Some(socks5) => RawClient::new_proxy_ssl(
+                Some(socks5) => RawClient::new_proxy_ssl_pinned(
                     url.as_str(),
                     config.validate_domain(),
+                    pin,
                     socks5,
                     config.timeout(),
                     auth_provider,
                 )?,
-                None => RawClient::new_ssl(
+                None => RawClient::new_ssl_pinned(
                     url.as_str(),
                     config.validate_domain(),
+                    pin,
                     config.timeout(),
                     auth_provider,
                 )?,
             };
             #[cfg(not(feature = "proxy"))]
-            let raw_client = RawClient::new_ssl(
+            let raw_client = RawClient::new_ssl_pinned(
                 url.as_str(),
                 config.validate_domain(),
+                pin,
                 config.timeout(),
                 auth_provider,
             )?;
 
             return Ok(ClientType::SSL(raw_client));
+        }
+
+        // A pin with a non-TLS URL would silently connect in plaintext.
+        if pin.is_some() {
+            return Err(Error::Message(
+                "ca_certificate or certificate_fingerprint is set but the URL is not ssl://"
+                    .to_string(),
+            ));
         }
 
         #[cfg(not(any(feature = "openssl", feature = "rustls", feature = "rustls-ring")))]
@@ -463,5 +477,48 @@ mod tests {
         let exhausted = retries_exhausted(2, 2);
 
         assert!(!exhausted)
+    }
+
+    #[test]
+    fn ca_certificate_with_tcp_url_is_rejected_before_connecting() {
+        let config = crate::ConfigBuilder::new()
+            .ca_certificate(Some(b"unused".to_vec()))
+            .build();
+
+        // Port 1 is never contacted: the error must come before any connection attempt.
+        match ClientType::from_config("tcp://127.0.0.1:1", &config) {
+            Err(Error::Message(msg)) => assert!(msg.contains("not ssl://"), "{msg}"),
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("a pinned CA must not allow a plaintext connection"),
+        }
+    }
+
+    #[cfg(all(
+        any(feature = "rustls", feature = "rustls-ring"),
+        not(feature = "openssl")
+    ))]
+    #[test]
+    fn ca_certificate_pem_without_certificates_is_rejected() {
+        for pem in [
+            &b""[..],
+            b"not a pem",
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        ] {
+            assert!(
+                crate::raw_client::root_store_from_pem(pem).is_err(),
+                "accepted {:?}",
+                String::from_utf8_lossy(pem)
+            );
+        }
+    }
+
+    #[cfg(all(
+        any(feature = "rustls", feature = "rustls-ring"),
+        not(feature = "openssl")
+    ))]
+    #[test]
+    fn ca_certificate_with_malformed_base64_is_rejected() {
+        let pem = b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        assert!(crate::raw_client::root_store_from_pem(pem).is_err());
     }
 }
