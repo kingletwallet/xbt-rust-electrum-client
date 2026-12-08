@@ -670,30 +670,14 @@ impl RawClient<ElectrumSslStream> {
             socket_addrs.domain().ok_or(Error::MissingDomain)?;
         }
 
-        match timeout {
-            Some(timeout) => {
-                let stream = connect_with_total_timeout(socket_addrs.clone(), timeout)?;
-                stream.set_read_timeout(Some(timeout))?;
-                stream.set_write_timeout(Some(timeout))?;
-                Self::new_ssl_from_stream_pinned(
-                    socket_addrs,
-                    validate_domain,
-                    pin,
-                    stream,
-                    auth_provider,
-                )
-            }
-            None => {
-                let stream = TcpStream::connect(socket_addrs.clone())?;
-                Self::new_ssl_from_stream_pinned(
-                    socket_addrs,
-                    validate_domain,
-                    pin,
-                    stream,
-                    auth_provider,
-                )
-            }
-        }
+        let (session, stream) = connect_tls(socket_addrs.clone(), timeout, &|| {
+            tls_session(&socket_addrs, validate_domain, pin)
+        })?;
+        let client = Self::from(StreamOwned::new(session, stream))
+            .with_auth(auth_provider)
+            .negotiate_protocol_version()?;
+
+        Ok(client)
     }
 
     /// Create a new SSL client using an existing TcpStream
@@ -721,58 +705,7 @@ impl RawClient<ElectrumSslStream> {
         tcp_stream: TcpStream,
         auth_provider: Option<AuthProvider>,
     ) -> Result<Self, Error> {
-        use std::convert::TryFrom;
-
-        let provider = default_crypto_provider()?;
-        let builder = ClientConfig::builder();
-
-        let config =
-            match pin {
-                // A pinned CA always means full verification: chain to these anchors only
-                // (no webpki roots) and the certificate must be valid for the host.
-                Some(TlsPin::CaCertificate(pem)) => {
-                    socket_addr.domain().ok_or(Error::MissingDomain)?;
-                    builder
-                        .with_root_certificates(root_store_from_pem(pem)?)
-                        .with_no_client_auth()
-                }
-                Some(TlsPin::Fingerprint(fingerprint)) => {
-                    socket_addr.domain().ok_or(Error::MissingDomain)?;
-                    builder
-                        .dangerous()
-                        .with_custom_certificate_verifier(std::sync::Arc::new(
-                            pinning::FingerprintVerifier::new(*fingerprint, provider),
-                        ))
-                        .with_no_client_auth()
-                }
-                None if validate_domain => {
-                    socket_addr.domain().ok_or(Error::MissingDomain)?;
-                    builder
-                        .with_root_certificates(webpki_root_store())
-                        .with_no_client_auth()
-                }
-                None => builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(std::sync::Arc::new(
-                        #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
-                        danger::NoCertificateVerification::new(
-                            rustls::crypto::aws_lc_rs::default_provider(),
-                        ),
-                        #[cfg(feature = "rustls-ring")]
-                        danger::NoCertificateVerification::new(
-                            rustls::crypto::ring::default_provider(),
-                        ),
-                    ))
-                    .with_no_client_auth(),
-            };
-
-        let domain = socket_addr.domain().unwrap_or("NONE").to_string();
-        let session = ClientConnection::new(
-            std::sync::Arc::new(config),
-            ServerName::try_from(domain.clone())
-                .map_err(|_| Error::InvalidDNSNameError(domain.clone()))?,
-        )
-        .map_err(Error::CouldNotCreateConnection)?;
+        let session = tls_session(&socket_addr, validate_domain, pin)?;
         let stream = StreamOwned::new(session, tcp_stream);
 
         let client = Self::from(stream)
@@ -781,6 +714,168 @@ impl RawClient<ElectrumSslStream> {
 
         Ok(client)
     }
+}
+
+/// A client TLS session for the domain in `socket_addr`, verifying the server as
+/// [`RawClient::new_ssl_pinned`] describes.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn tls_session<A: ToSocketAddrsDomain>(
+    socket_addr: &A,
+    validate_domain: bool,
+    pin: Option<TlsPin<'_>>,
+) -> Result<ClientConnection, Error> {
+    use std::convert::TryFrom;
+
+    let provider = default_crypto_provider()?;
+    let builder = ClientConfig::builder();
+
+    let config = match pin {
+        // A pinned CA always means full verification: chain to these anchors only
+        // (no webpki roots) and the certificate must be valid for the host.
+        Some(TlsPin::CaCertificate(pem)) => {
+            socket_addr.domain().ok_or(Error::MissingDomain)?;
+            builder
+                .with_root_certificates(root_store_from_pem(pem)?)
+                .with_no_client_auth()
+        }
+        Some(TlsPin::Fingerprint(fingerprint)) => {
+            socket_addr.domain().ok_or(Error::MissingDomain)?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(
+                    pinning::FingerprintVerifier::new(*fingerprint, provider),
+                ))
+                .with_no_client_auth()
+        }
+        None if validate_domain => {
+            socket_addr.domain().ok_or(Error::MissingDomain)?;
+            builder
+                .with_root_certificates(webpki_root_store())
+                .with_no_client_auth()
+        }
+        None => builder
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(
+                #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
+                danger::NoCertificateVerification::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ),
+                #[cfg(feature = "rustls-ring")]
+                danger::NoCertificateVerification::new(rustls::crypto::ring::default_provider()),
+            ))
+            .with_no_client_auth(),
+    };
+
+    let domain = socket_addr.domain().unwrap_or("NONE").to_string();
+    ClientConnection::new(
+        std::sync::Arc::new(config),
+        ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
+    )
+    .map_err(Error::CouldNotCreateConnection)
+}
+
+/// Connects to each address `socket_addrs` resolves to in turn, like
+/// [`connect_with_total_timeout`], but counts an address as reached only once the TLS
+/// handshake with it is done. A name can resolve to an address where the port is open but
+/// the service is not behind it: StartOS, for one, answers TLS on a host's IPv6 address
+/// for a service that listens on IPv4 only, and ends the handshake with an alert. Such an
+/// attempt moves on to the next address. A certificate the session's verifier rejects ends
+/// the connection at once, so pins and their errors work as with a single address.
+///
+/// The timeout is split over the addresses as in [`connect_with_total_timeout`] and covers
+/// the handshake too; the returned stream has the whole timeout for reads and writes.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn connect_tls<A: ToSocketAddrs>(
+    socket_addrs: A,
+    timeout: Option<Duration>,
+    new_session: &dyn Fn() -> Result<ClientConnection, Error>,
+) -> Result<(ClientConnection, TcpStream), Error> {
+    let addrs = socket_addrs.to_socket_addrs()?.collect::<Vec<_>>();
+    let mut attempt_timeout = timeout;
+    let mut errors = Vec::new();
+    let mut handshakes_failed = 0;
+    for (index, addr) in addrs.iter().enumerate() {
+        if index < addrs.len() - 1 {
+            attempt_timeout = attempt_timeout.map(|t| t.div_f32(2.0));
+        }
+        info!(
+            "Trying to connect to {} (attempt {}/{}) with timeout {:?}",
+            addr,
+            index + 1,
+            addrs.len(),
+            attempt_timeout
+        );
+        let connected = match attempt_timeout {
+            Some(t) => TcpStream::connect_timeout(addr, t),
+            None => TcpStream::connect(addr),
+        };
+        let mut tcp = match connected {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                warn!("Connection error: {:?}", e);
+                errors.push(e.into());
+                continue;
+            }
+        };
+        tcp.set_read_timeout(attempt_timeout)?;
+        tcp.set_write_timeout(attempt_timeout)?;
+        let mut session = new_session()?;
+        let handshake = (|| {
+            while session.is_handshaking() {
+                session.complete_io(&mut tcp)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        match handshake {
+            Ok(()) => {
+                tcp.set_read_timeout(timeout)?;
+                tcp.set_write_timeout(timeout)?;
+                return Ok((session, tcp));
+            }
+            Err(e) if refused_by_peer(&e) => {
+                warn!("TLS handshake with {} failed: {:?}", addr, e);
+                handshakes_failed += 1;
+                errors.push(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // One address that answered and refused TLS: its error, as before this function.
+    if addrs.len() == 1 && handshakes_failed == 1 {
+        return Err(errors.remove(0));
+    }
+    Err(Error::AllAttemptsErrored(errors))
+}
+
+/// The server ended the handshake: it sent an alert or closed the connection, or did not
+/// answer in time. Anything else, such as a certificate the verifier rejected, is not
+/// something another address of the same server would change.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn refused_by_peer(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    let alert = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| matches!(inner, rustls::Error::AlertReceived(_)));
+    alert
+        || matches!(
+            e.kind(),
+            UnexpectedEof
+                | ConnectionReset
+                | ConnectionAborted
+                | BrokenPipe
+                | TimedOut
+                | WouldBlock
+        )
 }
 
 /// Installs the crate's default rustls crypto provider if none is installed yet, and
@@ -864,11 +959,30 @@ pub fn fetch_server_certificates(
         .ok_or_else(|| Error::Message("fetching certificates needs an ssl:// URL".to_string()))?;
     let timeout = config.timeout();
 
+    let recorder = Arc::new(
+        pinning::ChainRecorder::new(webpki_root_store(), default_crypto_provider()?)
+            .map_err(Error::CouldNotCreateConnection)?,
+    );
+    let tls_config = Arc::new(
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(recorder.clone())
+            .with_no_client_auth(),
+    );
+    let new_session = |domain: Option<&str>| {
+        let domain = domain.ok_or(Error::MissingDomain)?.to_string();
+        ClientConnection::new(
+            tls_config.clone(),
+            ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
+        )
+        .map_err(Error::CouldNotCreateConnection)
+    };
+
     #[cfg(feature = "proxy")]
-    let (mut tcp, domain) = match config.socks5() {
+    let (mut conn, mut tcp) = match config.socks5() {
         Some(proxy) => {
             let target = addr.to_target_addr()?;
-            let domain = target.domain().map(str::to_string);
+            let mut conn = new_session(target.domain())?;
             let stream = match proxy.credentials.as_ref() {
                 Some(cred) => Socks5Stream::connect_with_password(
                     &proxy.addr,
@@ -879,39 +993,19 @@ pub fn fetch_server_certificates(
                 )?,
                 None => Socks5Stream::connect(&proxy.addr, target, timeout)?,
             };
-            (stream.into_inner(), domain)
+            let mut tcp = stream.into_inner();
+            tcp.set_read_timeout(timeout)?;
+            tcp.set_write_timeout(timeout)?;
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp)?;
+            }
+            (conn, tcp)
         }
-        None => (
-            connect_tcp(addr, timeout)?,
-            addr.domain().map(str::to_string),
-        ),
+        None => connect_tls(addr, timeout, &|| new_session(addr.domain()))?,
     };
     #[cfg(not(feature = "proxy"))]
-    let (mut tcp, domain) = (
-        connect_tcp(addr, timeout)?,
-        addr.domain().map(str::to_string),
-    );
-    tcp.set_read_timeout(timeout)?;
-    tcp.set_write_timeout(timeout)?;
+    let (mut conn, mut tcp) = connect_tls(addr, timeout, &|| new_session(addr.domain()))?;
 
-    let domain = domain.ok_or(Error::MissingDomain)?;
-    let recorder = Arc::new(
-        pinning::ChainRecorder::new(webpki_root_store(), default_crypto_provider()?)
-            .map_err(Error::CouldNotCreateConnection)?,
-    );
-    let tls_config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(recorder.clone())
-        .with_no_client_auth();
-    let mut conn = ClientConnection::new(
-        Arc::new(tls_config),
-        ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
-    )
-    .map_err(Error::CouldNotCreateConnection)?;
-
-    while conn.is_handshaking() {
-        conn.complete_io(&mut tcp)?;
-    }
     conn.send_close_notify();
     // Best effort: the chain is already recorded.
     let _ = conn.complete_io(&mut tcp);
@@ -925,17 +1019,6 @@ pub fn fetch_server_certificates(
         chain: recorded.chain,
         publicly_trusted: recorded.publicly_trusted,
     })
-}
-
-#[cfg(all(
-    any(feature = "rustls", feature = "rustls-ring"),
-    not(feature = "openssl")
-))]
-fn connect_tcp(addr: &str, timeout: Option<Duration>) -> Result<TcpStream, Error> {
-    match timeout {
-        Some(timeout) => connect_with_total_timeout(addr, timeout),
-        None => Ok(TcpStream::connect(addr)?),
-    }
 }
 
 /// Builds a root store from PEM-encoded CA certificates. Errors if the PEM is malformed,

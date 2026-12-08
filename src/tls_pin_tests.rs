@@ -244,3 +244,162 @@ fn fetch_needs_an_ssl_url() {
     let err = fetch_server_certificates("tcp://127.0.0.1:1", &Default::default()).unwrap_err();
     assert!(err.to_string().contains("ssl://"), "{err}");
 }
+
+/// Resolves to the given addresses in order, with 127.0.0.1 as the name to verify, like a
+/// host name with an IPv6 and an IPv4 address.
+#[derive(Clone)]
+struct Addresses(Vec<std::net::SocketAddr>);
+
+impl std::net::ToSocketAddrs for Addresses {
+    type Iter = std::vec::IntoIter<std::net::SocketAddr>;
+    fn to_socket_addrs(&self) -> std::io::Result<Self::Iter> {
+        Ok(self.0.clone().into_iter())
+    }
+}
+
+impl crate::raw_client::ToSocketAddrsDomain for Addresses {
+    fn domain(&self) -> Option<&str> {
+        Some("127.0.0.1")
+    }
+}
+
+/// Picks no certificate for any name.
+#[derive(Debug)]
+struct NoCertificate;
+
+impl ResolvesServerCert for NoCertificate {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+}
+
+/// Like StartOS on an IPv6 address for a service that listens on IPv4 only: the port is
+/// open and answers TLS, but ends the handshake with an alert. Serves `connections`
+/// connections; the thread returns how many it saw.
+fn refuse_tls(connections: usize) -> (std::net::SocketAddr, JoinHandle<usize>) {
+    let provider = default_crypto_provider().unwrap();
+    let config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCertificate)),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut seen = 0;
+        for _ in 0..connections {
+            let Ok((tcp, _)) = listener.accept() else {
+                break;
+            };
+            seen += 1;
+            tcp.set_read_timeout(TIMEOUT).unwrap();
+            let mut stream = StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp);
+            let _ = stream.flush();
+            let mut byte = [0u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        }
+        seen
+    });
+    (addr, handle)
+}
+
+#[test]
+fn an_address_that_refuses_tls_moves_on_to_the_next() {
+    let (refusing, refuser) = refuse_tls(1);
+    let (good, server) = startos_like_server();
+    let addresses = Addresses(vec![refusing, good.parse().unwrap()]);
+    RawClient::new_ssl_pinned(
+        addresses,
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(refuser.join().unwrap(), 1);
+    assert!(server.join().unwrap().unwrap().contains("server.version"));
+}
+
+#[test]
+fn a_rejected_certificate_does_not_move_on() {
+    // A pin that fails on the first address must not be retried elsewhere: the error is
+    // the pin's, and the second address is never contacted.
+    let (attacker, _attacker) = serve(&[ATTACKER_LEAF, ATTACKER_ROOT], ATTACKER_LEAF_KEY);
+    let untouched = TcpListener::bind("127.0.0.1:0").unwrap();
+    untouched.set_nonblocking(true).unwrap();
+    let addresses = Addresses(vec![
+        attacker.parse().unwrap(),
+        untouched.local_addr().unwrap(),
+    ]);
+    let err = RawClient::new_ssl_pinned(
+        addresses,
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(FINGERPRINT_MISMATCH), "{err}");
+    assert_eq!(
+        untouched.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn every_address_refusing_reports_each_attempt() {
+    let (first, _a) = refuse_tls(1);
+    let (second, _b) = refuse_tls(1);
+    let err = RawClient::new_ssl_pinned(
+        Addresses(vec![first, second]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap_err();
+    match err {
+        crate::Error::AllAttemptsErrored(errors) => assert_eq!(errors.len(), 2),
+        e => panic!("unexpected error: {e}"),
+    }
+}
+
+#[test]
+fn one_address_refusing_reports_its_own_error() {
+    let (only, _a) = refuse_tls(1);
+    let err = RawClient::new_ssl_pinned(
+        Addresses(vec![only]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::IOError(_)),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn fetch_moves_on_from_an_address_that_refuses_tls() {
+    // localhost resolves to ::1 and 127.0.0.1. Refuse on ::1 and serve on 127.0.0.1 at
+    // the same port, whichever order the resolver gives.
+    let (good, server) = startos_like_server();
+    let port = good.rsplit(':').next().unwrap();
+    let Ok(v6) = TcpListener::bind(format!("[::1]:{port}")) else {
+        return; // no IPv6 loopback here
+    };
+    let refuser = std::thread::spawn(move || {
+        if let Ok((tcp, _)) = v6.accept() {
+            drop(tcp); // closes before any TLS: UnexpectedEof on the client
+        }
+    });
+    let config = ConfigBuilder::new().timeout(TIMEOUT).build();
+    let certs = fetch_server_certificates(&format!("ssl://localhost:{port}"), &config).unwrap();
+    assert_eq!(certs.chain.len(), 3);
+    assert_eq!(server.join().unwrap(), Ok(String::new()));
+    drop(refuser);
+}
