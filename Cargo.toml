@@ -55,3 +55,9 @@ use-openssl = ["openssl"]
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 bitreq = { version = "0.3.4", features = ["async-https", "json-using-serde"] }
+
+# The tests decode BLAKE2b headers (164 bytes), so they need the same rust-bitcoin fork as
+# Kinglet. A [patch] here applies only when this crate is built on its own: bdk-ffi, which
+# pulls this crate in, keeps its own [patch] section.
+[patch.crates-io]
+bitcoin = { git = "https://github.com/kingletwallet/xbt-rust-bitcoin", rev = "23b96530b3469562f505ba6cad44972ca9f1882f" }

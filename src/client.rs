@@ -89,6 +89,9 @@ macro_rules! impl_inner_call {
 
                                     if retries_exhausted(failed_attempts, $self.config.retry()) {
                                         warn!("re-creating client failed after {} attempts", failed_attempts);
+                                        // As above: the last cause may be the one that
+                                        // matters, such as a certificate that changed.
+                                        errors.push(e);
                                         return Err(Error::AllAttemptsErrored(errors));
                                     }
 

@@ -17,7 +17,6 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use log::{debug, error, info, trace, warn};
 
-use bitcoin::consensus::encode::deserialize;
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Script, Txid};
 
@@ -39,7 +38,9 @@ use crate::stream::ClonableStream;
 
 use crate::api::ElectrumApi;
 use crate::batch::Batch;
-use crate::config::{AuthProvider, TlsPin};
+use crate::config::AuthProvider;
+#[cfg(any(feature = "openssl", feature = "rustls", feature = "rustls-ring"))]
+use crate::config::TlsPin;
 use crate::types::*;
 
 /// Client name sent to the server during protocol version negotiation.
@@ -85,6 +86,15 @@ pub trait ToSocketAddrsDomain: ToSocketAddrs {
     fn domain(&self) -> Option<&str> {
         None
     }
+
+    /// The name a pinned TLS session is opened for: the domain, or the IP address itself
+    /// where there is no domain, so a pin also works for an IP address behind a proxy.
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+    fn server_name(&self) -> Option<ServerName<'static>> {
+        use std::convert::TryFrom;
+        self.domain()
+            .and_then(|domain| ServerName::try_from(domain.to_string()).ok())
+    }
 }
 
 impl ToSocketAddrsDomain for &str {
@@ -106,6 +116,27 @@ impl ToSocketAddrsDomain for TargetAddr {
             TargetAddr::Ip(_) => None,
             TargetAddr::Domain(domain, _) => Some(domain.as_str()),
         }
+    }
+
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+    fn server_name(&self) -> Option<ServerName<'static>> {
+        use std::convert::TryFrom;
+        match self {
+            TargetAddr::Ip(addr) => Some(ServerName::IpAddress(addr.ip().into())),
+            TargetAddr::Domain(domain, _) => ServerName::try_from(domain.clone()).ok(),
+        }
+    }
+}
+
+/// The server name for a pinned session: see [`ToSocketAddrsDomain::server_name`].
+#[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+fn pinned_server_name<A: ToSocketAddrsDomain + ?Sized>(
+    addr: &A,
+) -> Result<ServerName<'static>, Error> {
+    match (addr.server_name(), addr.domain()) {
+        (Some(name), _) => Ok(name),
+        (None, Some(domain)) => Err(Error::InvalidDNSNameError(domain.to_string())),
+        (None, None) => Err(Error::MissingDomain),
     }
 }
 
@@ -736,13 +767,13 @@ fn tls_session<A: ToSocketAddrsDomain>(
         // A pinned CA always means full verification: chain to these anchors only
         // (no webpki roots) and the certificate must be valid for the host.
         Some(TlsPin::CaCertificate(pem)) => {
-            socket_addr.domain().ok_or(Error::MissingDomain)?;
+            pinned_server_name(socket_addr)?;
             builder
                 .with_root_certificates(root_store_from_pem(pem)?)
                 .with_no_client_auth()
         }
         Some(TlsPin::Fingerprint(fingerprint)) => {
-            socket_addr.domain().ok_or(Error::MissingDomain)?;
+            pinned_server_name(socket_addr)?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(std::sync::Arc::new(
@@ -756,25 +787,24 @@ fn tls_session<A: ToSocketAddrsDomain>(
                 .with_root_certificates(webpki_root_store())
                 .with_no_client_auth()
         }
+        // The same provider as the other branches, so the verifier and the session agree.
         None => builder
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(
-                #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
-                danger::NoCertificateVerification::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ),
-                #[cfg(feature = "rustls-ring")]
-                danger::NoCertificateVerification::new(rustls::crypto::ring::default_provider()),
+                danger::NoCertificateVerification::new((*provider).clone()),
             ))
             .with_no_client_auth(),
     };
 
-    let domain = socket_addr.domain().unwrap_or("NONE").to_string();
-    ClientConnection::new(
-        std::sync::Arc::new(config),
-        ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
-    )
-    .map_err(Error::CouldNotCreateConnection)
+    let name = match socket_addr.server_name() {
+        Some(name) => name,
+        None => {
+            let domain = socket_addr.domain().unwrap_or("NONE").to_string();
+            ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?
+        }
+    };
+    ClientConnection::new(std::sync::Arc::new(config), name)
+        .map_err(Error::CouldNotCreateConnection)
 }
 
 /// Connects to each address `socket_addrs` resolves to in turn, like
@@ -936,12 +966,27 @@ pub struct ServerCertificates {
     pub publicly_trusted: bool,
 }
 
+/// How long [`fetch_server_certificates`] waits when the config sets no timeout.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl"),
+    not(test)
+))]
+const FETCH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl"),
+    test
+))]
+const FETCH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Fetches the certificate chain an `ssl://` server presents, e.g. to show its fingerprint
 /// before choosing one for [`ConfigBuilder::certificate_fingerprint`].
 ///
 /// Completes the TLS handshake with any certificate and then closes the connection
 /// without sending anything over it: no Electrum request is made. Honours the socks5
-/// proxy and timeout in `config`; any pin in `config` is not used.
+/// proxy and timeout in `config`, and waits at most 30 seconds when `config` sets no
+/// timeout. Any pin in `config` is not used.
 ///
 /// [`ConfigBuilder::certificate_fingerprint`]: crate::ConfigBuilder::certificate_fingerprint
 #[cfg(all(
@@ -952,12 +997,12 @@ pub fn fetch_server_certificates(
     url: &str,
     config: &crate::Config,
 ) -> Result<ServerCertificates, Error> {
-    use std::convert::TryFrom;
-
     let addr = url
         .strip_prefix("ssl://")
         .ok_or_else(|| Error::Message("fetching certificates needs an ssl:// URL".to_string()))?;
-    let timeout = config.timeout();
+    // Shown to a person waiting for an answer, so never wait forever, even without a
+    // timeout in the config.
+    let timeout = config.timeout().or(Some(FETCH_DEFAULT_TIMEOUT));
 
     let recorder = Arc::new(
         pinning::ChainRecorder::new(webpki_root_store(), default_crypto_provider()?)
@@ -969,20 +1014,15 @@ pub fn fetch_server_certificates(
             .with_custom_certificate_verifier(recorder.clone())
             .with_no_client_auth(),
     );
-    let new_session = |domain: Option<&str>| {
-        let domain = domain.ok_or(Error::MissingDomain)?.to_string();
-        ClientConnection::new(
-            tls_config.clone(),
-            ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?,
-        )
-        .map_err(Error::CouldNotCreateConnection)
+    let new_session = |name: Result<ServerName<'static>, Error>| {
+        ClientConnection::new(tls_config.clone(), name?).map_err(Error::CouldNotCreateConnection)
     };
 
     #[cfg(feature = "proxy")]
     let (mut conn, mut tcp) = match config.socks5() {
         Some(proxy) => {
             let target = addr.to_target_addr()?;
-            let mut conn = new_session(target.domain())?;
+            let mut conn = new_session(pinned_server_name(&target))?;
             let stream = match proxy.credentials.as_ref() {
                 Some(cred) => Socks5Stream::connect_with_password(
                     &proxy.addr,
@@ -1001,10 +1041,11 @@ pub fn fetch_server_certificates(
             }
             (conn, tcp)
         }
-        None => connect_tls(addr, timeout, &|| new_session(addr.domain()))?,
+        None => connect_tls(addr, timeout, &|| new_session(pinned_server_name(&addr)))?,
     };
     #[cfg(not(feature = "proxy"))]
-    let (mut conn, mut tcp) = connect_tls(addr, timeout, &|| new_session(addr.domain()))?;
+    let (mut conn, mut tcp) =
+        connect_tls(addr, timeout, &|| new_session(pinned_server_name(&addr)))?;
 
     conn.send_close_notify();
     // Best effort: the chain is already recorded.
@@ -1023,7 +1064,10 @@ pub fn fetch_server_certificates(
 
 /// Builds a root store from PEM-encoded CA certificates. Errors if the PEM is malformed,
 /// a certificate is rejected as a trust anchor, or no certificate is found at all.
-#[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
 pub(crate) fn root_store_from_pem(pem: &[u8]) -> Result<RootCertStore, Error> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
 

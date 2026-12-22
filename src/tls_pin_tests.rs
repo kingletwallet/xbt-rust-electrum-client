@@ -15,6 +15,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
+use crate::api::ElectrumApi;
 use crate::raw_client::{default_crypto_provider, RawClient};
 use crate::{
     certificate_fingerprint, fetch_server_certificates, ClientType, ConfigBuilder, TlsPin,
@@ -57,43 +58,71 @@ impl ResolvesServerCert for AnyKey {
 /// A one-connection Electrum server on 127.0.0.1. The thread returns the first line the
 /// client sent ("" if it sent nothing), or the error that ended the connection.
 fn serve(chain: &[&[u8]], key: &[u8]) -> (String, JoinHandle<Result<String, String>>) {
+    let config = server_config(chain, key);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = std::thread::spawn(move || answer_one(&listener, config));
+    (addr, handle)
+}
+
+/// Like [`serve`], but for two connections in turn, each with its own certificates: a
+/// server whose certificate changes between a client's first connection and its reconnect.
+fn serve_twice(
+    first: (&[&[u8]], &[u8]),
+    second: (&[&[u8]], &[u8]),
+) -> (String, JoinHandle<Vec<Result<String, String>>>) {
+    let configs = [
+        server_config(first.0, first.1),
+        server_config(second.0, second.1),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = std::thread::spawn(move || {
+        configs
+            .into_iter()
+            .map(|config| answer_one(&listener, config))
+            .collect()
+    });
+    (addr, handle)
+}
+
+fn server_config(chain: &[&[u8]], key: &[u8]) -> Arc<ServerConfig> {
     let provider = default_crypto_provider().unwrap();
     let signing_key = provider
         .key_provider
         .load_private_key(PrivateKeyDer::from_pem_slice(key).unwrap())
         .unwrap();
     let certified = CertifiedKey::new(chain.iter().map(|c| der(c)).collect(), signing_key);
-    let config = Arc::new(
+    Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(AnyKey(Arc::new(certified)))),
-    );
+    )
+}
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let handle = std::thread::spawn(move || {
-        let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
-        tcp.set_read_timeout(TIMEOUT).unwrap();
-        let conn = ServerConnection::new(config).unwrap();
-        let mut reader = BufReader::new(StreamOwned::new(conn, tcp));
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) {
-            if req["method"] == "server.version" {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": ["TestServer", "1.4"],
-                });
-                writeln!(reader.get_mut(), "{resp}").map_err(|e| e.to_string())?;
-                reader.get_mut().flush().map_err(|e| e.to_string())?;
-            }
+/// Takes one connection, answers `server.version` if that is the first request, and
+/// closes. Returns the first line, or the error that ended the connection.
+fn answer_one(listener: &TcpListener, config: Arc<ServerConfig>) -> Result<String, String> {
+    let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(TIMEOUT).unwrap();
+    let conn = ServerConnection::new(config).unwrap();
+    let mut reader = BufReader::new(StreamOwned::new(conn, tcp));
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    if let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) {
+        if req["method"] == "server.version" {
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": ["TestServer", "1.4"],
+            });
+            writeln!(reader.get_mut(), "{resp}").map_err(|e| e.to_string())?;
+            reader.get_mut().flush().map_err(|e| e.to_string())?;
         }
-        Ok(line)
-    });
-    (addr, handle)
+    }
+    Ok(line)
 }
 
 fn connect_pinned(addr: &str, pin: &[u8; 32]) -> Result<(), crate::Error> {
@@ -402,4 +431,114 @@ fn fetch_moves_on_from_an_address_that_refuses_tls() {
     assert_eq!(certs.chain.len(), 3);
     assert_eq!(server.join().unwrap(), Ok(String::new()));
     drop(refuser);
+}
+
+#[test]
+fn a_certificate_change_on_reconnect_is_reported() {
+    // The first connection is the real server. It closes after one answer, so the next
+    // call reconnects, and there the certificate has changed. With retries left the
+    // client gives up while reconnecting, and the list it returns must end with the pin's
+    // error, not only the closed connection before it.
+    let (addr, server) = serve_twice(
+        (&[LEAF, INTERMEDIATE, ROOT], LEAF_KEY),
+        (&[ATTACKER_LEAF, ATTACKER_ROOT], ATTACKER_LEAF_KEY),
+    );
+    let config = ConfigBuilder::new()
+        .certificate_fingerprint(Some(fingerprint(ROOT)))
+        .timeout(TIMEOUT)
+        .retry(1)
+        .build();
+    let client = crate::Client::from_config(&format!("ssl://{addr}"), config).unwrap();
+    let err = client.ping().unwrap_err();
+    match &err {
+        crate::Error::AllAttemptsErrored(errors) => {
+            let last = errors.last().map(|e| e.to_string()).unwrap_or_default();
+            assert!(last.contains(FINGERPRINT_MISMATCH), "{err:?}");
+        }
+        other => panic!("expected AllAttemptsErrored, got {other:?}"),
+    }
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Through a SOCKS5 proxy an IP address reaches the session as `TargetAddr::Ip`, which has
+/// no domain. A pin must still work there, with the IP address as the server name, as it
+/// does without a proxy. The stream is a direct connection standing in for the proxy's.
+#[cfg(feature = "proxy")]
+#[test]
+fn pin_works_for_an_ip_address_behind_a_proxy() {
+    use crate::socks::TargetAddr;
+    let (addr, _server) = startos_like_server();
+    let socket: std::net::SocketAddr = addr.parse().unwrap();
+    let tcp = std::net::TcpStream::connect(socket).unwrap();
+    tcp.set_read_timeout(TIMEOUT).unwrap();
+    RawClient::new_ssl_from_stream_pinned(
+        TargetAddr::Ip(socket),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        tcp,
+        None,
+    )
+    .unwrap();
+}
+
+/// The same with the wrong pin: an IP address must not loosen the check.
+#[cfg(feature = "proxy")]
+#[test]
+fn wrong_pin_for_an_ip_address_behind_a_proxy_is_refused() {
+    use crate::socks::TargetAddr;
+    let (addr, _server) = serve(&[ATTACKER_LEAF, ATTACKER_ROOT], ATTACKER_LEAF_KEY);
+    let socket: std::net::SocketAddr = addr.parse().unwrap();
+    let tcp = std::net::TcpStream::connect(socket).unwrap();
+    tcp.set_read_timeout(TIMEOUT).unwrap();
+    let err = RawClient::new_ssl_from_stream_pinned(
+        TargetAddr::Ip(socket),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        tcp,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(FINGERPRINT_MISMATCH), "{err}");
+}
+
+/// A server that takes the connection but never answers the handshake must not hang the
+/// caller when no timeout is set: fetching gives up after its own default.
+#[test]
+fn fetch_without_a_timeout_gives_up_on_a_silent_server() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let holder = std::thread::spawn(move || {
+        let held = silent.accept();
+        std::thread::sleep(Duration::from_secs(10));
+        drop(held);
+    });
+    let started = std::time::Instant::now();
+    let result = fetch_server_certificates(&format!("ssl://{addr}"), &Default::default());
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(holder);
+}
+
+/// A refusal on one address and a wrong certificate on the next end in the certificate's
+/// error: moving on never hides a failed pin behind the refusal before it.
+#[test]
+fn a_refusal_then_a_wrong_certificate_reports_the_certificate() {
+    let (refusing, refuser) = refuse_tls(1);
+    let (attacker, _attacker) = serve(&[ATTACKER_LEAF, ATTACKER_ROOT], ATTACKER_LEAF_KEY);
+    let addresses = Addresses(vec![refusing, attacker.parse().unwrap()]);
+    let err = RawClient::new_ssl_pinned(
+        addresses,
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(FINGERPRINT_MISMATCH), "{err}");
+    assert_eq!(refuser.join().unwrap(), 1);
 }

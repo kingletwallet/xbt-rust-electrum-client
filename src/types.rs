@@ -310,7 +310,15 @@ impl GetHeadersRes {
     /// Reads an answer by its form, not by the negotiated version: a server on the BLAKE2b
     /// chain can negotiate 1.8 and still send the concatenated form.
     pub(crate) fn parse(result: serde_json::Value) -> Result<Self, Error> {
-        let answer = result.clone();
+        // On an error, a summary of the answer rather than a copy of it: a full answer is
+        // hundreds of kB of hex, and copying it for every call cost more than the parse.
+        let summary = |count: usize, found: usize, bytes_left: usize| {
+            Error::InvalidResponse(serde_json::json!({
+                "count": count,
+                "headers_found": found,
+                "bytes_left": bytes_left,
+            }))
+        };
         let parsed = if result.get("headers").is_some() {
             // A list of hex strings, one header each.
             let mut parsed: GetHeadersRes = serde_json::from_value(result)?;
@@ -332,7 +340,7 @@ impl GetHeadersRes {
                 rest = &rest[read..];
             }
             if !rest.is_empty() {
-                return Err(Error::InvalidResponse(answer));
+                return Err(summary(legacy.count, headers.len(), rest.len()));
             }
             GetHeadersRes {
                 max: legacy.max,
@@ -342,7 +350,7 @@ impl GetHeadersRes {
             }
         };
         if parsed.headers.len() != parsed.count {
-            return Err(Error::InvalidResponse(answer));
+            return Err(summary(parsed.count, parsed.headers.len(), 0));
         }
         Ok(parsed)
     }
