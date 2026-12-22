@@ -105,7 +105,18 @@ fn server_config(chain: &[&[u8]], key: &[u8]) -> Arc<ServerConfig> {
 /// Takes one connection, answers `server.version` if that is the first request, and
 /// closes. Returns the first line, or the error that ended the connection.
 fn answer_one(listener: &TcpListener, config: Arc<ServerConfig>) -> Result<String, String> {
+    answer_one_after(listener, config, Duration::ZERO)
+}
+
+/// [`answer_one`], with `delay` between taking the connection and starting TLS: a server
+/// that is there but slow, as over a slow mobile network.
+fn answer_one_after(
+    listener: &TcpListener,
+    config: Arc<ServerConfig>,
+    delay: Duration,
+) -> Result<String, String> {
     let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+    std::thread::sleep(delay);
     tcp.set_read_timeout(TIMEOUT).unwrap();
     let conn = ServerConnection::new(config).unwrap();
     let mut reader = BufReader::new(StreamOwned::new(conn, tcp));
@@ -421,16 +432,25 @@ fn fetch_moves_on_from_an_address_that_refuses_tls() {
     let Ok(v6) = TcpListener::bind(format!("[::1]:{port}")) else {
         return; // no IPv6 loopback here
     };
+    // Only meaningful when ::1 comes first: otherwise nothing is refused and the test
+    // would pass without moving on. Say so instead of passing quietly.
+    let first = std::net::ToSocketAddrs::to_socket_addrs(&format!("localhost:{port}"))
+        .unwrap()
+        .next();
+    if !first.is_some_and(|a| a.is_ipv6()) {
+        eprintln!("skipped: localhost does not resolve to ::1 first here");
+        return;
+    }
     let refuser = std::thread::spawn(move || {
-        if let Ok((tcp, _)) = v6.accept() {
-            drop(tcp); // closes before any TLS: UnexpectedEof on the client
-        }
+        let (tcp, _) = v6.accept().unwrap();
+        drop(tcp); // closes before any TLS: UnexpectedEof on the client
     });
     let config = ConfigBuilder::new().timeout(TIMEOUT).build();
     let certs = fetch_server_certificates(&format!("ssl://localhost:{port}"), &config).unwrap();
     assert_eq!(certs.chain.len(), 3);
     assert_eq!(server.join().unwrap(), Ok(String::new()));
-    drop(refuser);
+    // ::1 was tried and refused before 127.0.0.1 answered.
+    refuser.join().unwrap();
 }
 
 #[test]
@@ -541,4 +561,50 @@ fn a_refusal_then_a_wrong_certificate_reports_the_certificate() {
     .unwrap_err();
     assert!(err.to_string().contains(FINGERPRINT_MISMATCH), "{err}");
     assert_eq!(refuser.join().unwrap(), 1);
+}
+
+/// A server that is there but slow to start TLS is not passed over for the next address:
+/// the handshake has the whole timeout, and only a refusal moves on.
+#[test]
+fn a_slow_first_address_is_not_skipped() {
+    let config = server_config(&[LEAF, INTERMEDIATE, ROOT], LEAF_KEY);
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow.local_addr().unwrap();
+    let server =
+        std::thread::spawn(move || answer_one_after(&slow, config, Duration::from_millis(3500)));
+    let (refusing, _refuser) = refuse_tls(1);
+    RawClient::new_ssl_pinned(
+        Addresses(vec![slow_addr, refusing]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap();
+    assert!(server.join().unwrap().unwrap().contains("server.version"));
+}
+
+/// Something other than TLS on an address, such as a web server, is the wrong service
+/// there, like the StartOS case: move on to the next address.
+#[test]
+fn an_address_that_answers_without_tls_moves_on() {
+    let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_addr = plain.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut tcp, _)) = plain.accept() {
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            let _ = tcp.flush();
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    let (good, server) = startos_like_server();
+    RawClient::new_ssl_pinned(
+        Addresses(vec![plain_addr, good.parse().unwrap()]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        TIMEOUT,
+        None,
+    )
+    .unwrap();
+    assert!(server.join().unwrap().unwrap().contains("server.version"));
 }

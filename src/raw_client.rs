@@ -815,8 +815,10 @@ fn tls_session<A: ToSocketAddrsDomain>(
 /// attempt moves on to the next address. A certificate the session's verifier rejects ends
 /// the connection at once, so pins and their errors work as with a single address.
 ///
-/// The timeout is split over the addresses as in [`connect_with_total_timeout`] and covers
-/// the handshake too; the returned stream has the whole timeout for reads and writes.
+/// The TCP connect timeout is split over the addresses as in [`connect_with_total_timeout`].
+/// The handshake has the whole timeout for each read and write, as a session started on a
+/// plain stream would: a server that answers but slowly is still the server, and is not
+/// passed over for the next address. Only a refusal moves on.
 #[cfg(all(
     any(feature = "rustls", feature = "rustls-ring"),
     not(feature = "openssl")
@@ -853,8 +855,8 @@ fn connect_tls<A: ToSocketAddrs>(
                 continue;
             }
         };
-        tcp.set_read_timeout(attempt_timeout)?;
-        tcp.set_write_timeout(attempt_timeout)?;
+        tcp.set_read_timeout(timeout)?;
+        tcp.set_write_timeout(timeout)?;
         let mut session = new_session()?;
         let handshake = (|| {
             while session.is_handshaking() {
@@ -863,11 +865,7 @@ fn connect_tls<A: ToSocketAddrs>(
             Ok::<(), std::io::Error>(())
         })();
         match handshake {
-            Ok(()) => {
-                tcp.set_read_timeout(timeout)?;
-                tcp.set_write_timeout(timeout)?;
-                return Ok((session, tcp));
-            }
+            Ok(()) => return Ok((session, tcp)),
             Err(e) if refused_by_peer(&e) => {
                 warn!("TLS handshake with {} failed: {:?}", addr, e);
                 handshakes_failed += 1;
@@ -883,9 +881,10 @@ fn connect_tls<A: ToSocketAddrs>(
     Err(Error::AllAttemptsErrored(errors))
 }
 
-/// The server ended the handshake: it sent an alert or closed the connection, or did not
-/// answer in time. Anything else, such as a certificate the verifier rejected, is not
-/// something another address of the same server would change.
+/// Nothing that speaks TLS for this server is at the address: it sent an alert, closed the
+/// connection, or answered with something that is not TLS (a web server, a plain TCP
+/// port). Anything else, such as a certificate the verifier rejected or a server too slow
+/// to answer, is not something another address of the same server would change.
 #[cfg(all(
     any(feature = "rustls", feature = "rustls-ring"),
     not(feature = "openssl")
@@ -895,16 +894,18 @@ fn refused_by_peer(e: &std::io::Error) -> bool {
     let alert = e
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        .is_some_and(|inner| matches!(inner, rustls::Error::AlertReceived(_)));
+        .is_some_and(|inner| {
+            matches!(
+                inner,
+                rustls::Error::AlertReceived(_)
+                    | rustls::Error::InvalidMessage(_)
+                    | rustls::Error::PeerIncompatible(_)
+            )
+        });
     alert
         || matches!(
             e.kind(),
-            UnexpectedEof
-                | ConnectionReset
-                | ConnectionAborted
-                | BrokenPipe
-                | TimedOut
-                | WouldBlock
+            UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
         )
 }
 
