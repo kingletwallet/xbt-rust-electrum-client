@@ -608,3 +608,149 @@ fn an_address_that_answers_without_tls_moves_on() {
     .unwrap();
     assert!(server.join().unwrap().unwrap().contains("server.version"));
 }
+
+// Review of d852bee (26 Dec).
+
+/// An IP address reached through a SOCKS5 proxy has no domain, but validating it against
+/// the webpki roots needs only a server name, as it does without a proxy: the error is
+/// the certificate's, not a missing domain.
+#[cfg(feature = "proxy")]
+#[test]
+fn validation_without_a_pin_works_for_an_ip_address_behind_a_proxy() {
+    use crate::socks::TargetAddr;
+    let (addr, _server) = startos_like_server();
+    let socket: std::net::SocketAddr = addr.parse().unwrap();
+    let tcp = std::net::TcpStream::connect(socket).unwrap();
+    tcp.set_read_timeout(TIMEOUT).unwrap();
+    let err = RawClient::new_ssl_from_stream_pinned(TargetAddr::Ip(socket), true, None, tcp, None)
+        .unwrap_err();
+    assert!(!matches!(err, crate::Error::MissingDomain), "{err:?}");
+}
+
+/// An IPv6 literal in brackets is the address, not "[".
+#[test]
+fn an_ipv6_literal_is_its_own_server_name() {
+    use crate::raw_client::ToSocketAddrsDomain;
+    use rustls::pki_types::ServerName;
+    let addr = "[2001:db8::1]:50002";
+    assert_eq!(addr.domain(), Some("2001:db8::1"));
+    assert!(matches!(addr.server_name(), Some(ServerName::IpAddress(_))));
+    assert_eq!("example.com:50002".domain(), Some("example.com"));
+    assert_eq!("127.0.0.1:50002".domain(), Some("127.0.0.1"));
+}
+
+/// The same IPv6 literal connects, where this machine has an IPv6 loopback.
+#[test]
+fn an_ipv6_literal_connects() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback here");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(&[SELF_SIGNED], SELF_SIGNED_KEY);
+    let server = std::thread::spawn(move || answer_one(&listener, config));
+    connect_pinned(&format!("[::1]:{port}"), &fingerprint(SELF_SIGNED)).unwrap();
+    assert!(server.join().unwrap().unwrap().contains("server.version"));
+}
+
+/// Without a timeout, one address whose TCP connect fails reports that error, as
+/// `TcpStream::connect` does and the client did before the addresses were tried in turn.
+#[test]
+fn without_a_timeout_one_closed_address_reports_its_own_error() {
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let err = RawClient::new_ssl_pinned(
+        Addresses(vec![closed]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, crate::Error::IOError(_)), "{err:?}");
+}
+
+/// A name that resolves to no address says so.
+#[test]
+fn no_address_says_it_could_not_resolve() {
+    for timeout in [None, TIMEOUT] {
+        let err = RawClient::new_ssl_pinned(
+            Addresses(vec![]),
+            true,
+            Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+            timeout,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("resolve"), "{err:?}");
+    }
+}
+
+/// An address that takes the connection and then says nothing, such as an IPv6 route that
+/// goes nowhere, is given up after the timeout, and the next address is tried.
+#[test]
+fn a_silent_address_moves_on_after_the_timeout() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let holder = std::thread::spawn(move || {
+        let held = silent.accept();
+        std::thread::sleep(Duration::from_secs(6));
+        drop(held);
+    });
+    let (good, server) = startos_like_server();
+    RawClient::new_ssl_pinned(
+        Addresses(vec![silent_addr, good.parse().unwrap()]),
+        true,
+        Some(TlsPin::Fingerprint(&fingerprint(ROOT))),
+        Some(Duration::from_secs(1)),
+        None,
+    )
+    .unwrap();
+    assert!(server.join().unwrap().unwrap().contains("server.version"));
+    drop(holder);
+}
+
+/// A server that sends its handshake a byte at a time, each in time for the read timeout,
+/// cannot keep the fetch going past its timeout.
+#[test]
+fn fetch_gives_up_on_a_trickling_server_at_its_timeout() {
+    let trickler = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = trickler.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = trickler.accept() else {
+            return;
+        };
+        // A TLS 1.2 handshake record of 16 kB, the length a server hello and chain may have.
+        if tcp.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]).is_err() {
+            return;
+        }
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(200));
+            if tcp.write_all(&[0x02]).is_err() {
+                return;
+            }
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let config = ConfigBuilder::new()
+            .timeout(Some(Duration::from_secs(1)))
+            .build();
+        let _ = tx.send(fetch_server_certificates(&format!("ssl://{addr}"), &config).is_err());
+    });
+    let failed = rx.recv_timeout(Duration::from_secs(6));
+    assert_eq!(
+        failed,
+        Ok(true),
+        "still fetching after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}

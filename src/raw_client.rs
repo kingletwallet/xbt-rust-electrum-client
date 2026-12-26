@@ -12,7 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 use log::{debug, error, info, trace, warn};
@@ -98,8 +98,12 @@ pub trait ToSocketAddrsDomain: ToSocketAddrs {
 }
 
 impl ToSocketAddrsDomain for &str {
+    /// The host before the port: for an IPv6 literal, the address inside the brackets.
     fn domain(&self) -> Option<&str> {
-        self.split(':').next()
+        match self.strip_prefix('[') {
+            Some(rest) => rest.split(']').next(),
+            None => self.split(':').next(),
+        }
     }
 }
 
@@ -128,8 +132,12 @@ impl ToSocketAddrsDomain for TargetAddr {
     }
 }
 
-/// The server name for a pinned session: see [`ToSocketAddrsDomain::server_name`].
-#[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+/// The server name for a session that verifies the server: see
+/// [`ToSocketAddrsDomain::server_name`].
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
 fn pinned_server_name<A: ToSocketAddrsDomain + ?Sized>(
     addr: &A,
 ) -> Result<ServerName<'static>, Error> {
@@ -266,39 +274,86 @@ impl RawClient<ElectrumPlaintextStream> {
 
 fn connect_with_total_timeout<A: ToSocketAddrs>(
     socket_addrs: A,
-    mut timeout: Duration,
+    timeout: Duration,
 ) -> Result<TcpStream, Error> {
-    // Use the same algorithm as curl: 1/2 on the first host, 1/4 on the second one, etc.
-    // https://curl.se/mail/lib-2014-11/0164.html
+    let addrs = socket_addrs.to_socket_addrs()?.collect::<Vec<_>>();
+    match connect_each(&addrs, Some(timeout), None, |_, tcp| Ok(tcp)) {
+        Ok(tcp) => Ok(tcp),
+        Err(Failed::Each(errors)) => Err(Error::AllAttemptsErrored(errors)),
+        Err(Failed::Stopped(e)) => Err(e),
+    }
+}
 
+/// Why [`connect_each`] reached no address.
+enum Failed {
+    /// Every address failed, each with its error in this list.
+    Each(Vec<Error>),
+    /// An address failed in a way another address of the same server would not change.
+    Stopped(Error),
+}
+
+/// What [`connect_each`]'s step after the TCP connect says when it fails: whether to try
+/// the next address.
+type StepFailed = (Error, bool);
+
+/// Connects to each of `addrs` in turn and hands the stream to `reach`, until `reach` is
+/// done with one. The timeout is split as curl splits it: 1/2 on the first address, 1/4 on
+/// the second, and so on (https://curl.se/mail/lib-2014-11/0164.html). No TCP connect
+/// lasts past `deadline`. `reach` gets the attempt's index and the stream.
+fn connect_each<T>(
+    addrs: &[std::net::SocketAddr],
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    mut reach: impl FnMut(usize, TcpStream) -> Result<T, StepFailed>,
+) -> Result<T, Failed> {
+    let mut attempt_timeout = timeout;
     let mut errors = Vec::new();
-
-    let addrs = socket_addrs
-        .to_socket_addrs()?
-        .enumerate()
-        .collect::<Vec<_>>();
-    for (index, addr) in &addrs {
-        if *index < addrs.len() - 1 {
-            timeout = timeout.div_f32(2.0);
+    for (index, addr) in addrs.iter().enumerate() {
+        if index < addrs.len() - 1 {
+            attempt_timeout = attempt_timeout.map(|t| t.div_f32(2.0));
         }
-
+        let connect_timeout = match (attempt_timeout, deadline) {
+            (t, None) => t,
+            (t, Some(deadline)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    errors.push(timed_out("connecting").into());
+                    break;
+                }
+                Some(t.map_or(left, |t| t.min(left)))
+            }
+        };
         info!(
             "Trying to connect to {} (attempt {}/{}) with timeout {:?}",
             addr,
             index + 1,
             addrs.len(),
-            timeout
+            connect_timeout
         );
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(socket) => return Ok(socket),
+        let connected = match connect_timeout {
+            Some(t) => TcpStream::connect_timeout(addr, t),
+            None => TcpStream::connect(addr),
+        };
+        let tcp = match connected {
+            Ok(tcp) => tcp,
             Err(e) => {
                 warn!("Connection error: {:?}", e);
                 errors.push(e.into());
+                continue;
             }
+        };
+        match reach(index, tcp) {
+            Ok(reached) => return Ok(reached),
+            Err((e, true)) => errors.push(e),
+            Err((e, false)) => return Err(Failed::Stopped(e)),
         }
     }
+    Err(Failed::Each(errors))
+}
 
-    Err(Error::AllAttemptsErrored(errors))
+/// The error of a step that ran out of time.
+fn timed_out(step: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{step} timed out"))
 }
 
 #[cfg(feature = "openssl")]
@@ -697,12 +752,11 @@ impl RawClient<ElectrumSslStream> {
             timeout
         );
 
-        if validate_domain || pin.is_some() {
-            socket_addrs.domain().ok_or(Error::MissingDomain)?;
-        }
-
-        let (session, stream) = connect_tls(socket_addrs.clone(), timeout, &|| {
-            tls_session(&socket_addrs, validate_domain, pin)
+        // Once for every address the name resolves to, and before any of them is contacted.
+        let (config, name) = tls_config(&socket_addrs, validate_domain, pin)?;
+        let (session, stream) = connect_tls(socket_addrs, timeout, None, &|| {
+            ClientConnection::new(config.clone(), name.clone())
+                .map_err(Error::CouldNotCreateConnection)
         })?;
         let client = Self::from(StreamOwned::new(session, stream))
             .with_auth(auth_provider)
@@ -758,67 +812,75 @@ fn tls_session<A: ToSocketAddrsDomain>(
     validate_domain: bool,
     pin: Option<TlsPin<'_>>,
 ) -> Result<ClientConnection, Error> {
+    let (config, name) = tls_config(socket_addr, validate_domain, pin)?;
+    ClientConnection::new(config, name).map_err(Error::CouldNotCreateConnection)
+}
+
+/// The client config and server name for TLS sessions with `socket_addr`, verifying the
+/// server as [`RawClient::new_ssl_pinned`] describes.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn tls_config<A: ToSocketAddrsDomain>(
+    socket_addr: &A,
+    validate_domain: bool,
+    pin: Option<TlsPin<'_>>,
+) -> Result<(Arc<ClientConfig>, ServerName<'static>), Error> {
     use std::convert::TryFrom;
+
+    // A session that checks the certificate needs the host's name, or the IP address
+    // where there is none. One that checks nothing sends any name.
+    let name = match pinned_server_name(socket_addr) {
+        Ok(name) => name,
+        Err(Error::MissingDomain) if !validate_domain && pin.is_none() => {
+            ServerName::try_from("NONE").map_err(|_| Error::InvalidDNSNameError("NONE".into()))?
+        }
+        Err(e) => return Err(e),
+    };
 
     let provider = default_crypto_provider()?;
     let builder = ClientConfig::builder();
-
     let config = match pin {
         // A pinned CA always means full verification: chain to these anchors only
         // (no webpki roots) and the certificate must be valid for the host.
-        Some(TlsPin::CaCertificate(pem)) => {
-            pinned_server_name(socket_addr)?;
-            builder
-                .with_root_certificates(root_store_from_pem(pem)?)
-                .with_no_client_auth()
-        }
-        Some(TlsPin::Fingerprint(fingerprint)) => {
-            pinned_server_name(socket_addr)?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(std::sync::Arc::new(
-                    pinning::FingerprintVerifier::new(*fingerprint, provider),
-                ))
-                .with_no_client_auth()
-        }
-        None if validate_domain => {
-            socket_addr.domain().ok_or(Error::MissingDomain)?;
-            builder
-                .with_root_certificates(webpki_root_store())
-                .with_no_client_auth()
-        }
+        Some(TlsPin::CaCertificate(pem)) => builder
+            .with_root_certificates(root_store_from_pem(pem)?)
+            .with_no_client_auth(),
+        Some(TlsPin::Fingerprint(fingerprint)) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(pinning::FingerprintVerifier::new(
+                *fingerprint,
+                provider,
+            )))
+            .with_no_client_auth(),
+        None if validate_domain => builder
+            .with_root_certificates(webpki_root_store())
+            .with_no_client_auth(),
         // The same provider as the other branches, so the verifier and the session agree.
         None => builder
             .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(
-                danger::NoCertificateVerification::new((*provider).clone()),
-            ))
+            .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification::new(
+                (*provider).clone(),
+            )))
             .with_no_client_auth(),
     };
-
-    let name = match socket_addr.server_name() {
-        Some(name) => name,
-        None => {
-            let domain = socket_addr.domain().unwrap_or("NONE").to_string();
-            ServerName::try_from(domain.clone()).map_err(|_| Error::InvalidDNSNameError(domain))?
-        }
-    };
-    ClientConnection::new(std::sync::Arc::new(config), name)
-        .map_err(Error::CouldNotCreateConnection)
+    Ok((Arc::new(config), name))
 }
 
-/// Connects to each address `socket_addrs` resolves to in turn, like
-/// [`connect_with_total_timeout`], but counts an address as reached only once the TLS
-/// handshake with it is done. A name can resolve to an address where the port is open but
-/// the service is not behind it: StartOS, for one, answers TLS on a host's IPv6 address
-/// for a service that listens on IPv4 only, and ends the handshake with an alert. Such an
-/// attempt moves on to the next address. A certificate the session's verifier rejects ends
-/// the connection at once, so pins and their errors work as with a single address.
+/// Connects to each address `socket_addrs` resolves to in turn (see [`connect_each`]), but
+/// counts an address as reached only once the TLS handshake with it is done. A name can
+/// resolve to an address where the port is open but the service is not behind it:
+/// StartOS, for one, answers TLS on a host's IPv6 address for a service that listens on
+/// IPv4 only, and ends the handshake with an alert. Such an attempt moves on to the next
+/// address, and so does one that says nothing until the timeout, such as an IPv6 route
+/// that goes nowhere. A certificate the session's verifier rejects ends the connection at
+/// once, so pins and their errors work as with a single address.
 ///
-/// The TCP connect timeout is split over the addresses as in [`connect_with_total_timeout`].
-/// The handshake has the whole timeout for each read and write, as a session started on a
-/// plain stream would: a server that answers but slowly is still the server, and is not
-/// passed over for the next address. Only a refusal moves on.
+/// The handshake with each address has the whole timeout, not the share its TCP connect
+/// gets: a server that answers but slowly is still the server, and is not passed over.
+/// Nothing lasts past `deadline`. Without a timeout, a failure is reported as
+/// `TcpStream::connect` reports it, by the last address's error.
 #[cfg(all(
     any(feature = "rustls", feature = "rustls-ring"),
     not(feature = "openssl")
@@ -826,59 +888,113 @@ fn tls_session<A: ToSocketAddrsDomain>(
 fn connect_tls<A: ToSocketAddrs>(
     socket_addrs: A,
     timeout: Option<Duration>,
+    deadline: Option<Instant>,
     new_session: &dyn Fn() -> Result<ClientConnection, Error>,
 ) -> Result<(ClientConnection, TcpStream), Error> {
     let addrs = socket_addrs.to_socket_addrs()?.collect::<Vec<_>>();
-    let mut attempt_timeout = timeout;
-    let mut errors = Vec::new();
-    let mut handshakes_failed = 0;
-    for (index, addr) in addrs.iter().enumerate() {
-        if index < addrs.len() - 1 {
-            attempt_timeout = attempt_timeout.map(|t| t.div_f32(2.0));
-        }
-        info!(
-            "Trying to connect to {} (attempt {}/{}) with timeout {:?}",
-            addr,
-            index + 1,
-            addrs.len(),
-            attempt_timeout
-        );
-        let connected = match attempt_timeout {
-            Some(t) => TcpStream::connect_timeout(addr, t),
-            None => TcpStream::connect(addr),
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        )
+        .into());
+    }
+    let last = addrs.len() - 1;
+    let mut refusals = 0;
+    let reached = connect_each(&addrs, timeout, deadline, |index, mut tcp| {
+        let mut session = new_session().map_err(|e| (e, false))?;
+        let handshake_deadline = match (timeout.map(|t| Instant::now() + t), deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
-        let mut tcp = match connected {
-            Ok(tcp) => tcp,
-            Err(e) => {
-                warn!("Connection error: {:?}", e);
-                errors.push(e.into());
-                continue;
+        match handshake(&mut session, &mut tcp, handshake_deadline) {
+            Ok(()) => {
+                tcp.set_read_timeout(timeout)
+                    .map_err(|e| (e.into(), false))?;
+                tcp.set_write_timeout(timeout)
+                    .map_err(|e| (e.into(), false))?;
+                Ok((session, tcp))
             }
-        };
-        tcp.set_read_timeout(timeout)?;
-        tcp.set_write_timeout(timeout)?;
-        let mut session = new_session()?;
-        let handshake = (|| {
-            while session.is_handshaking() {
-                session.complete_io(&mut tcp)?;
-            }
-            Ok::<(), std::io::Error>(())
-        })();
-        match handshake {
-            Ok(()) => return Ok((session, tcp)),
             Err(e) if refused_by_peer(&e) => {
-                warn!("TLS handshake with {} failed: {:?}", addr, e);
-                handshakes_failed += 1;
-                errors.push(e.into());
+                warn!("TLS handshake failed: {:?}", e);
+                refusals += 1;
+                Err((e.into(), true))
             }
-            Err(e) => return Err(e.into()),
+            // Silent until the timeout: another address may be the server. Not a refusal,
+            // and on the last address the timeout is the answer.
+            Err(e) if index < last && is_timeout(&e) => {
+                warn!("TLS handshake timed out: {:?}", e);
+                Err((e.into(), true))
+            }
+            Err(e) => Err((e.into(), false)),
+        }
+    });
+    match reached {
+        Ok(reached) => Ok(reached),
+        Err(Failed::Stopped(e)) => Err(e),
+        // One address that answered and refused TLS: its error, as before this function.
+        Err(Failed::Each(mut errors)) if addrs.len() == 1 && refusals == 1 => Err(errors.remove(0)),
+        Err(Failed::Each(mut errors)) if timeout.is_none() && refusals == 0 => {
+            Err(errors.pop().expect("an error for each address"))
+        }
+        Err(Failed::Each(errors)) => Err(Error::AllAttemptsErrored(errors)),
+    }
+}
+
+/// Completes the TLS handshake on `tcp`, giving up at `deadline`: each read and write gets
+/// only the time that is left, so a server that sends a byte at a time cannot draw it out.
+/// One read or write at a time, since `complete_io` keeps reading until the handshake is
+/// done, past any deadline. Errors as `complete_io` gives them.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn handshake(
+    session: &mut ClientConnection,
+    tcp: &mut TcpStream,
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    use std::io::{Error as IoError, ErrorKind};
+    while session.is_handshaking() || session.wants_write() {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out("TLS handshake"));
+            }
+            tcp.set_read_timeout(Some(left))?;
+            tcp.set_write_timeout(Some(left))?;
+        }
+        if session.wants_write() {
+            session.write_tls(tcp)?;
+        } else if session.wants_read() {
+            if session.read_tls(tcp)? == 0 {
+                return Err(IoError::new(ErrorKind::UnexpectedEof, "tls handshake eof"));
+            }
+            if let Err(e) = session.process_new_packets() {
+                // The alert rustls queued for the server, if it can still be sent.
+                let _ = session.write_tls(tcp);
+                return Err(IoError::new(ErrorKind::InvalidData, e));
+            }
+        } else {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "TLS handshake stalled",
+            ));
         }
     }
-    // One address that answered and refused TLS: its error, as before this function.
-    if addrs.len() == 1 && handshakes_failed == 1 {
-        return Err(errors.remove(0));
-    }
-    Err(Error::AllAttemptsErrored(errors))
+    Ok(())
+}
+
+/// A read or write that hit its timeout (`WouldBlock` on Unix), or a deadline.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 /// Nothing that speaks TLS for this server is at the address: it sent an alert, closed the
@@ -986,8 +1102,9 @@ const FETCH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// Completes the TLS handshake with any certificate and then closes the connection
 /// without sending anything over it: no Electrum request is made. Honours the socks5
-/// proxy and timeout in `config`, and waits at most 30 seconds when `config` sets no
-/// timeout. Any pin in `config` is not used.
+/// proxy in `config`. The timeout in `config`, or 30 seconds when it sets none, bounds
+/// the whole fetch: the name lookup, the connects and the handshake together. Any pin in
+/// `config` is not used.
 ///
 /// [`ConfigBuilder::certificate_fingerprint`]: crate::ConfigBuilder::certificate_fingerprint
 #[cfg(all(
@@ -1002,8 +1119,10 @@ pub fn fetch_server_certificates(
         .strip_prefix("ssl://")
         .ok_or_else(|| Error::Message("fetching certificates needs an ssl:// URL".to_string()))?;
     // Shown to a person waiting for an answer, so never wait forever, even without a
-    // timeout in the config.
-    let timeout = config.timeout().or(Some(FETCH_DEFAULT_TIMEOUT));
+    // timeout in the config, nor longer than the timeout in all.
+    let timeout = config.timeout().unwrap_or(FETCH_DEFAULT_TIMEOUT);
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
 
     let recorder = Arc::new(
         pinning::ChainRecorder::new(webpki_root_store(), default_crypto_provider()?)
@@ -1015,38 +1134,41 @@ pub fn fetch_server_certificates(
             .with_custom_certificate_verifier(recorder.clone())
             .with_no_client_auth(),
     );
-    let new_session = |name: Result<ServerName<'static>, Error>| {
-        ClientConnection::new(tls_config.clone(), name?).map_err(Error::CouldNotCreateConnection)
+    let new_session = |name: &ServerName<'static>| {
+        ClientConnection::new(tls_config.clone(), name.clone())
+            .map_err(Error::CouldNotCreateConnection)
+    };
+    let direct = || {
+        let name = pinned_server_name(&addr)?;
+        let addrs = resolve_by(addr, deadline)?;
+        connect_tls(&addrs[..], Some(left()), Some(deadline), &|| {
+            new_session(&name)
+        })
     };
 
     #[cfg(feature = "proxy")]
     let (mut conn, mut tcp) = match config.socks5() {
         Some(proxy) => {
             let target = addr.to_target_addr()?;
-            let mut conn = new_session(pinned_server_name(&target))?;
+            let mut conn = new_session(&pinned_server_name(&target)?)?;
             let stream = match proxy.credentials.as_ref() {
                 Some(cred) => Socks5Stream::connect_with_password(
                     &proxy.addr,
                     target,
                     &cred.username,
                     &cred.password,
-                    timeout,
+                    Some(left()),
                 )?,
-                None => Socks5Stream::connect(&proxy.addr, target, timeout)?,
+                None => Socks5Stream::connect(&proxy.addr, target, Some(left()))?,
             };
             let mut tcp = stream.into_inner();
-            tcp.set_read_timeout(timeout)?;
-            tcp.set_write_timeout(timeout)?;
-            while conn.is_handshaking() {
-                conn.complete_io(&mut tcp)?;
-            }
+            handshake(&mut conn, &mut tcp, Some(deadline))?;
             (conn, tcp)
         }
-        None => connect_tls(addr, timeout, &|| new_session(pinned_server_name(&addr)))?,
+        None => direct()?,
     };
     #[cfg(not(feature = "proxy"))]
-    let (mut conn, mut tcp) =
-        connect_tls(addr, timeout, &|| new_session(pinned_server_name(&addr)))?;
+    let (mut conn, mut tcp) = direct()?;
 
     conn.send_close_notify();
     // Best effort: the chain is already recorded.
@@ -1061,6 +1183,25 @@ pub fn fetch_server_certificates(
         chain: recorded.chain,
         publicly_trusted: recorded.publicly_trusted,
     })
+}
+
+/// Resolves `addr` like `to_socket_addrs`, but gives up at `deadline`: a name server that
+/// never answers must not keep a person waiting. The lookup cannot be cancelled; it ends
+/// in its own thread, and its answer is dropped.
+#[cfg(all(
+    any(feature = "rustls", feature = "rustls-ring"),
+    not(feature = "openssl")
+))]
+fn resolve_by(addr: &str, deadline: Instant) -> Result<Vec<std::net::SocketAddr>, Error> {
+    let (answer, answered) = channel();
+    let name = addr.to_string();
+    std::thread::spawn(move || {
+        let _ = answer.send(name.to_socket_addrs().map(Iterator::collect::<Vec<_>>));
+    });
+    match answered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(addrs) => Ok(addrs?),
+        Err(_) => Err(timed_out("name lookup").into()),
+    }
 }
 
 /// Builds a root store from PEM-encoded CA certificates. Errors if the PEM is malformed,
